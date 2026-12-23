@@ -11,9 +11,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: Keep the same signing key so updates install over the old app
+        uses: actions/cache@v4
+        with:
+          path: sign.jks
+          key: aim-sign
+      - name: Make signing key
+        run: |
+          [ -f sign.jks ] || keytool -genkeypair -keystore sign.jks -storetype JKS -storepass android -keypass android -alias aim -keyalg RSA -validity 10000 -dname CN=Aim
       - name: Create project
         run: |
-          mkdir -p src/main/java/com/aim
+          mkdir -p src/main/java/com/aim/
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -24,7 +32,11 @@ jobs:
           android {
               namespace 'com.aim'
               compileSdk 34
-              defaultConfig { applicationId 'com.aim'; minSdk 30; targetSdk 34; versionCode 2; versionName '2.0' }
+              defaultConfig { applicationId 'com.aim'; minSdk 30; targetSdk 34; versionCode 3; versionName '3.0' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              signingConfigs {
+                  debug { storeFile file('sign.jks'); storePassword 'android'; keyAlias 'aim'; keyPassword 'android' }
+              }
           }
           EOF
           cat > src/main/AndroidManifest.xml <<'EOF'
@@ -39,7 +51,8 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
-              <service android:name=".Overlay" android:foregroundServiceType="mediaProjection"/>
+              <service android:name=".Overlay" 
+                  android:foregroundServiceType="mediaProjection"/>
             </application>
           </manifest>
           EOF
@@ -82,6 +95,7 @@ jobs:
           import android.app.*;
           import android.content.*;
           import android.content.pm.ServiceInfo;
+          import android.content.res.Configuration;
           import android.graphics.*;
           import android.graphics.drawable.GradientDrawable;
           import android.hardware.display.*;
@@ -92,36 +106,39 @@ jobs:
           import android.view.*;
           import android.widget.*;
           import java.nio.ByteBuffer;
-          import java.util.ArrayList;
 
           public class Overlay extends Service {
-              static final int CYAN = 0xFF00E5FF, AMBER = 0xFFFFC400, DARK = 0xEE14181F;
-              // name, min, max, default
-              static final String[] NAMES = {"Ball size", "White sensitivity", "Gap in guide line",
-                      "Ghost ball offset", "Cushion bounces", "Line thickness", "Object ball line (0 off, 1 on)"};
-              static final int[] MIN = {10, 120, 2, -60, 0, 2, 0};
-              static final int[] MAX = {70, 250, 120, 60, 4, 14, 1};
-              static final int[] DEF = {28, 200, 30, 0, 2, 5, 1};
+              static final int PINK = 0xFFFF4FD8, AMBER = 0xFFFFC400, GREEN = 0xFF3DDC84, DARK = 0xF2171C24, SOFT = 0xFF2A323D;
+              static final int SIZE = 0, WHITE = 1, BOUNCE = 2, THICK = 3, CUE = 4;
+              static final String[] NAMES = {"Ball size", "White level", "Cushion bounces", "Line thickness", "Show cue ball path"};
+              static final int[] MIN = {14, 170, 0, 2, 0};
+              static final int[] MAX = {36, 250, 4, 12, 1};
+              static final int[] DEF = {22, 225, 1, 5, 1};
+              static final float[] EDGE = {440 / 2340f, 255 / 1080f, 1898 / 2340f, 985 / 1080f};
 
-              final int[] val = new int[7];
-              final float[] table = {0.12f, 0.18f, 0.88f, 0.88f};
-              volatile boolean tuning;
-              volatile Rect ui = new Rect();
-              volatile float[] aimPath, objPath, cue;
-              volatile String status = "Looking for the cue ball";
+              final int[] val = DEF.clone();
+              final float[] table = EDGE.clone();
+              volatile Detector.Result shown;
+              volatile String status = "Starting";
+              volatile boolean live;
+              boolean borders;
 
               WindowManager wm;
+              SharedPreferences prefs;
               Context themed;
               Board board;
-              LinearLayout box;
-              TextView statusView;
-              WindowManager.LayoutParams full, boxParams;
+              LinearLayout bar, panel;
+              TextView dot, statusView;
+              WindowManager.LayoutParams full, barAt, panelAt;
               MediaProjection projection;
               VirtualDisplay display;
               ImageReader reader;
               HandlerThread thread;
               Handler worker;
+              final Detector detector = new Detector();
+              byte[] data = new byte[0];
               int sw, sh;
+              long lastGood;
 
               public IBinder onBind(Intent i) { return null; }
 
@@ -134,23 +151,26 @@ jobs:
                           .setSmallIcon(android.R.drawable.ic_menu_view).build();
                   startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
 
-                  SharedPreferences s = getSharedPreferences("s", 0);
-                  for (int i = 0; i < val.length; i++) val[i] = s.getInt("v" + i, DEF[i]);
-                  for (int i = 0; i < 4; i++) table[i] = s.getFloat("t" + i, table[i]);
+                  prefs = getSharedPreferences("v3", 0);
+                  for (int i = 0; i < val.length; i++) val[i] = prefs.getInt("v" + i, DEF[i]);
+                  for (int i = 0; i < 4; i++) table[i] = prefs.getFloat("t" + i, EDGE[i]);
 
                   wm = (WindowManager) getSystemService(WINDOW_SERVICE);
                   themed = new ContextThemeWrapper(this, android.R.style.Theme_Material);
                   board = new Board(themed);
                   full = params(-1, -1);
-                  full.alpha = 0.8f;
-                  touch(false);
+                  full.alpha = 0.8f; // touches only reach the game when this is 0.8 or less
+                  full.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
                   wm.addView(board, full);
-                  box = new LinearLayout(themed);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  boxParams = params(-2, -2);
-                  boxParams.gravity = Gravity.TOP | Gravity.LEFT;
-                  buildBox();
-                  wm.addView(box, boxParams);
+
+                  bar = new LinearLayout(themed);
+                  bar.setGravity(Gravity.CENTER_VERTICAL);
+                  bar.setBackground(round(DARK, 24));
+                  barAt = params(-2, -2);
+                  barAt.x = dp(8);
+                  barAt.y = metrics().heightPixels - dp(56);
+                  fillBar();
+                  wm.addView(bar, barAt);
 
                   projection = getSystemService(MediaProjectionManager.class)
                           .getMediaProjection(in.getIntExtra("code", 0), (Intent) in.getParcelableExtra("data"));
@@ -165,12 +185,28 @@ jobs:
               }
 
               public void onDestroy() {
+                  if (worker != null) worker.removeCallbacksAndMessages(null);
                   if (thread != null) thread.quitSafely();
                   if (display != null) display.release();
                   if (projection != null) projection.stop();
+                  if (panel != null) wm.removeView(panel);
+                  if (bar != null) wm.removeView(bar);
                   if (board != null) wm.removeView(board);
-                  if (box != null) wm.removeView(box);
               }
+
+              public void onConfigurationChanged(Configuration c) {
+                  super.onConfigurationChanged(c);
+                  if (bar == null) return;
+                  barAt.x = dp(8);
+                  barAt.y = metrics().heightPixels - dp(56);
+                  wm.updateViewLayout(bar, barAt);
+                  closePanel();
+                  fillBar();
+              }
+
+              // ---------- interface ----------
+
+              int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
               WindowManager.LayoutParams params(int w, int h) {
                   WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
@@ -179,96 +215,163 @@ jobs:
                           | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                           | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                           PixelFormat.TRANSLUCENT);
+                  p.gravity = Gravity.TOP | Gravity.LEFT;
                   p.layoutInDisplayCutoutMode = 3;
                   p.setFitInsetsTypes(0);
                   return p;
               }
 
-              void touch(boolean on) {
-                  if (on) full.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                  else full.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-              }
-
-              GradientDrawable round(int color) {
+              GradientDrawable round(int color, float radius) {
                   GradientDrawable g = new GradientDrawable();
                   g.setColor(color);
-                  g.setCornerRadius(36);
+                  g.setCornerRadius(dp(radius));
                   return g;
               }
 
-              TextView chip(String text, int color, Runnable tap) {
+              TextView text(String s, int color, float size) {
                   TextView t = new TextView(themed);
-                  t.setText(text);
+                  t.setText(s);
                   t.setTextColor(color);
-                  t.setTextSize(14);
-                  t.setPadding(32, 20, 32, 20);
+                  t.setTextSize(size);
+                  return t;
+              }
+
+              TextView chip(String s, int color, Runnable tap) {
+                  TextView t = text(s, color, 14);
+                  t.setPadding(dp(12), dp(11), dp(12), dp(11));
                   t.setOnClickListener(v -> tap.run());
                   return t;
               }
 
-              void buildBox() {
-                  box.removeAllViews();
-                  LinearLayout bar = new LinearLayout(themed);
-                  bar.setBackground(round(DARK));
-                  bar.addView(chip(tuning ? "Done" : "Tune", CYAN, () -> {
-                      tuning = !tuning;
-                      touch(tuning);
-                      wm.updateViewLayout(board, full);
-                      buildBox();
-                  }));
-                  if (tuning) bar.addView(chip("Reset", Color.LTGRAY, () -> {
-                      for (int i = 0; i < val.length; i++) { val[i] = DEF[i]; save(i); }
-                      buildBox();
-                  }));
-                  bar.addView(chip("Close", Color.LTGRAY, this::stopSelf));
-                  box.addView(bar, new LinearLayout.LayoutParams(-2, -2));
+              /** Dragging `grip` moves the whole window. */
+              void movable(View grip, View window, WindowManager.LayoutParams at) {
+                  final float[] from = new float[4];
+                  grip.setOnTouchListener((v, e) -> {
+                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                          from[0] = e.getRawX();
+                          from[1] = e.getRawY();
+                          from[2] = at.x;
+                          from[3] = at.y;
+                      } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                          DisplayMetrics m = metrics();
+                          at.x = (int) Math.max(0, Math.min(m.widthPixels - dp(60), from[2] + e.getRawX() - from[0]));
+                          at.y = (int) Math.max(0, Math.min(m.heightPixels - dp(40), from[3] + e.getRawY() - from[1]));
+                          wm.updateViewLayout(window, at);
+                      }
+                      return true;
+                  });
+              }
+
+              void fillBar() {
+                  bar.removeAllViews();
+                  dot = text("\u25CF", live ? GREEN : Color.GRAY, 18);
+                  dot.setPadding(dp(14), dp(8), dp(8), dp(8));
+                  movable(dot, bar, barAt);
+                  bar.addView(dot);
+                  if (borders) {
+                      bar.addView(chip("Reset", Color.LTGRAY, () -> {
+                          for (int i = 0; i < 4; i++) table[i] = EDGE[i];
+                          saveTable();
+                          board.invalidate();
+                      }));
+                      bar.addView(chip("Done", GREEN, () -> setBorders(false)));
+                  } else {
+                      bar.addView(chip("Settings", Color.WHITE, () -> {
+                          if (panel == null) openPanel();
+                          else closePanel();
+                      }));
+                      bar.addView(chip("\u2715", Color.LTGRAY, this::stopSelf));
+                  }
+              }
+
+              void setBorders(boolean on) {
+                  borders = on;
+                  closePanel();
+                  if (on) full.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                  else full.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                  wm.updateViewLayout(board, full);
+                  fillBar();
+                  board.invalidate();
+              }
+
+              void closePanel() {
+                  if (panel == null) return;
+                  wm.removeView(panel);
+                  panel = null;
                   statusView = null;
-                  if (!tuning) return;
+              }
+
+              void openPanel() {
+                  panel = new LinearLayout(themed);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.setBackground(round(DARK, 18));
+                  panel.setPadding(dp(16), 0, dp(16), dp(12));
+                  DisplayMetrics m = metrics();
+                  panelAt = params(Math.min(dp(290), m.widthPixels - dp(20)), -2);
+                  panelAt.x = (m.widthPixels - panelAt.width) / 2;
+                  panelAt.y = dp(12);
+
+                  LinearLayout head = new LinearLayout(themed);
+                  head.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView title = text("\u2261  Drag to move", Color.LTGRAY, 14);
+                  title.setPadding(0, dp(12), 0, dp(12));
+                  movable(title, panel, panelAt);
+                  head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+                  head.addView(chip("Done", GREEN, this::closePanel));
+                  panel.addView(head);
 
                   LinearLayout list = new LinearLayout(themed);
                   list.setOrientation(LinearLayout.VERTICAL);
-                  list.setPadding(32, 24, 32, 24);
-                  statusView = label(status, AMBER);
+                  statusView = text(status, live ? GREEN : AMBER, 13);
                   list.addView(statusView);
-                  list.addView(label("Drag the two cyan corners to the inside edges of the table", Color.LTGRAY));
-                  for (int i = 0; i < val.length; i++) {
-                      final int k = i;
-                      final TextView name = label(NAMES[k] + ": " + val[k], Color.WHITE);
-                      SeekBar bar2 = new SeekBar(themed);
-                      bar2.setMax(MAX[k] - MIN[k]);
-                      bar2.setProgress(val[k] - MIN[k]);
-                      bar2.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                          public void onProgressChanged(SeekBar b, int p, boolean user) {
-                              val[k] = MIN[k] + p;
-                              name.setText(NAMES[k] + ": " + val[k]);
-                              save(k);
-                              board.invalidate();
-                          }
-                          public void onStartTrackingTouch(SeekBar b) {}
-                          public void onStopTrackingTouch(SeekBar b) {}
-                      });
-                      list.addView(name);
-                      list.addView(bar2);
-                  }
+                  for (int i = 0; i < val.length; i++) row(list, i);
+                  LinearLayout buttons = new LinearLayout(themed);
+                  buttons.setPadding(0, dp(12), 0, 0);
+                  TextView move = chip("Move borders", Color.WHITE, () -> setBorders(true));
+                  move.setBackground(round(SOFT, 12));
+                  buttons.addView(move);
+                  buttons.addView(chip("Reset all", Color.LTGRAY, () -> {
+                      for (int i = 0; i < val.length; i++) { val[i] = DEF[i]; prefs.edit().putInt("v" + i, val[i]).apply(); }
+                      closePanel();
+                      openPanel();
+                  }));
+                  list.addView(buttons);
                   ScrollView scroll = new ScrollView(themed);
-                  scroll.setBackground(round(DARK));
                   scroll.addView(list);
-                  DisplayMetrics m = metrics();
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(720, (int) (m.heightPixels * 0.6f));
-                  lp.topMargin = 12;
-                  box.addView(scroll, lp);
+                  panel.addView(scroll, new LinearLayout.LayoutParams(-1, Math.min(dp(330), m.heightPixels - dp(90))));
+                  wm.addView(panel, panelAt);
               }
 
-              TextView label(String text, int color) {
-                  TextView t = new TextView(themed);
-                  t.setText(text);
-                  t.setTextColor(color);
-                  t.setTextSize(13);
-                  t.setPadding(0, 16, 0, 4);
-                  return t;
+              String shownValue(int k) { return k == CUE ? (val[k] == 1 ? "On" : "Off") : "" + val[k]; }
+
+              void row(LinearLayout list, int k) {
+                  LinearLayout line = new LinearLayout(themed);
+                  line.setPadding(0, dp(12), 0, 0);
+                  line.addView(text(NAMES[k], Color.WHITE, 14), new LinearLayout.LayoutParams(0, -2, 1));
+                  TextView value = text(shownValue(k), AMBER, 14);
+                  line.addView(value);
+                  list.addView(line);
+                  SeekBar s = new SeekBar(themed);
+                  s.setMax(MAX[k] - MIN[k]);
+                  s.setProgress(val[k] - MIN[k]);
+                  s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar b, int p, boolean user) {
+                          val[k] = MIN[k] + p;
+                          value.setText(shownValue(k));
+                          prefs.edit().putInt("v" + k, val[k]).apply();
+                          board.invalidate();
+                      }
+                      public void onStartTrackingTouch(SeekBar b) {}
+                      public void onStopTrackingTouch(SeekBar b) {}
+                  });
+                  list.addView(s);
               }
 
-              void save(int i) { getSharedPreferences("s", 0).edit().putInt("v" + i, val[i]).apply(); }
+              void saveTable() {
+                  SharedPreferences.Editor e = prefs.edit();
+                  for (int i = 0; i < 4; i++) e.putFloat("t" + i, table[i]);
+                  e.apply();
+              }
 
               DisplayMetrics metrics() {
                   DisplayMetrics m = new DisplayMetrics();
@@ -276,269 +379,442 @@ jobs:
                   return m;
               }
 
+              // ---------- watching the screen ----------
+
               final Runnable loop = new Runnable() {
                   public void run() {
                       try {
                           see();
                       } catch (Exception e) {
-                          status = "Error: " + e.getMessage();
+                          status = "Error: " + e;
+                          live = false;
                       }
-                      worker.postDelayed(this, 80);
+                      // hold the lines through a missed frame or two, then clear them
+                      if (!live && SystemClock.uptimeMillis() - lastGood > 250) shown = null;
+                      board.post(refresh);
+                      worker.postDelayed(this, 25);
                   }
               };
 
-              // capture at half resolution
+              final Runnable refresh = new Runnable() {
+                  Detector.Result drawn;
+                  public void run() {
+                      dot.setTextColor(live ? GREEN : Color.GRAY);
+                      if (statusView != null && !status.contentEquals(statusView.getText())) {
+                          statusView.setText(status);
+                          statusView.setTextColor(live ? GREEN : AMBER);
+                      }
+                      if (drawn != shown) {
+                          drawn = shown;
+                          board.invalidate();
+                      }
+                  }
+              };
+
               void see() {
                   DisplayMetrics m = metrics();
-                  int w = m.widthPixels / 2, h = m.heightPixels / 2;
+                  int w = m.widthPixels, h = m.heightPixels;
                   if (w != sw || h != sh) {
                       sw = w;
                       sh = h;
                       ImageReader old = reader;
                       reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
                       if (display == null) {
-                          display = projection.createVirtualDisplay("aim", w, h, m.densityDpi / 2,
+                          display = projection.createVirtualDisplay("aim", w, h, m.densityDpi,
                                   DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, worker);
                       } else {
-                          display.resize(w, h, m.densityDpi / 2);
+                          display.resize(w, h, m.densityDpi);
                           display.setSurface(reader.getSurface());
                       }
                       if (old != null) old.close();
                   }
+                  if (w < h) {
+                      live = false;
+                      status = "Open your game to start";
+                      return;
+                  }
                   Image img = reader.acquireLatestImage();
                   if (img == null) return;
-                  Image.Plane plane = img.getPlanes()[0];
-                  int stride = plane.getRowStride();
-                  ByteBuffer buf = plane.getBuffer();
-                  byte[] data = new byte[buf.remaining()];
-                  buf.get(data);
-                  img.close();
-                  detect(data, stride, w, h);
-                  board.post(() -> {
-                      Rect r = new Rect();
-                      int[] at = new int[2];
-                      box.getLocationOnScreen(at);
-                      r.set(at[0], at[1], at[0] + box.getWidth(), at[1] + box.getHeight());
-                      ui = r;
-                      if (statusView != null) statusView.setText(status);
-                      board.invalidate();
-                  });
+                  int stride;
+                  try {
+                      Image.Plane plane = img.getPlanes()[0];
+                      stride = plane.getRowStride();
+                      ByteBuffer buf = plane.getBuffer();
+                      int need = stride * h;
+                      if (data.length < need) data = new byte[need];
+                      buf.get(data, 0, Math.min(need, buf.remaining()));
+                  } finally {
+                      img.close();
+                  }
+                  detector.l = table[0] * w;
+                  detector.t = table[1] * h;
+                  detector.r = table[2] * w;
+                  detector.b = table[3] * h;
+                  detector.R = val[SIZE] * h / 1080f;
+                  detector.level = val[WHITE];
+                  detector.bounces = val[BOUNCE];
+                  Detector.Result r = detector.detect(data, stride, w, h);
+                  status = r.status;
+                  live = r.ok;
+                  if (r.ok) {
+                      shown = r;
+                      lastGood = SystemClock.uptimeMillis();
+                  }
               }
 
-              int x0, y0, tw, th;
-              int[] rgb;
-              boolean[] white;
-
-              boolean isWhite(float x, float y) {
-                  int ix = Math.round(x) - x0, iy = Math.round(y) - y0;
-                  return ix >= 0 && iy >= 0 && ix < tw && iy < th && white[iy * tw + ix];
-              }
-
-              void detect(byte[] d, int stride, int w, int h) {
-                  aimPath = null;
-                  objPath = null;
-                  cue = null;
-                  x0 = (int) (table[0] * w);
-                  y0 = (int) (table[1] * h);
-                  tw = (int) (table[2] * w) - x0;
-                  th = (int) (table[3] * h) - y0;
-                  float r = val[0] / 2f;
-                  if (tw < 4 * r || th < 4 * r) { status = "Table box is too small"; return; }
-                  rgb = new int[tw * th];
-                  white = new boolean[tw * th];
-                  int[] sum = new int[(tw + 1) * (th + 1)];
-                  int[] hist = new int[4096];
-                  Rect skip = ui;
-                  for (int y = 0; y < th; y++) {
-                      int row = 0;
-                      for (int x = 0; x < tw; x++) {
-                          int o = (y + y0) * stride + (x + x0) * 4;
-                          int red = d[o] & 255, g = d[o + 1] & 255, b = d[o + 2] & 255;
-                          int i = y * tw + x;
-                          rgb[i] = (red << 16) | (g << 8) | b;
-                          hist[((red >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)]++;
-                          int lo = Math.min(red, Math.min(g, b)), hi = Math.max(red, Math.max(g, b));
-                          white[i] = lo >= val[1] && hi - lo <= 45 && !skip.contains((x + x0) * 2, (y + y0) * 2);
-                          if (white[i]) row++;
-                          sum[(y + 1) * (tw + 1) + x + 1] = sum[y * (tw + 1) + x + 1] + row;
-                      }
-                  }
-
-                  // cue ball = most solid white square that fits inside a ball
-                  int half = Math.max(2, (int) (r * 0.6f));
-                  float best = 0.8f;
-                  int bx = -1, by = -1;
-                  float area = 4f * half * half;
-                  for (int y = half; y < th - half; y += 2) {
-                      for (int x = half; x < tw - half; x += 2) {
-                          int a = (y - half) * (tw + 1), b = (y + half) * (tw + 1);
-                          float fill = (sum[b + x + half] - sum[b + x - half]
-                                  - sum[a + x + half] + sum[a + x - half]) / area;
-                          if (fill > best) { best = fill; bx = x; by = y; }
-                      }
-                  }
-                  if (bx < 0) { status = "Cue ball not found: check ball size, sensitivity, table box"; return; }
-                  float mx = 0, my = 0;
-                  int count = 0, reach = (int) (r * 1.2f);
-                  for (int y = -reach; y <= reach; y++) {
-                      for (int x = -reach; x <= reach; x++) {
-                          if (x * x + y * y <= reach * reach && isWhite(x0 + bx + x, y0 + by + y)) {
-                              mx += x;
-                              my += y;
-                              count++;
-                          }
-                      }
-                  }
-                  float cx = x0 + bx + (count > 0 ? mx / count : 0), cy = y0 + by + (count > 0 ? my / count : 0);
-                  cue = new float[]{cx * 2, cy * 2};
-
-                  // guide line = direction with the most white pixels leading away from the cue ball
-                  int steps = 1440, gap = val[2] / 2;
-                  int[] hits = new int[steps];
-                  float[] end = new float[steps];
-                  int top = 0;
-                  for (int a = 0; a < steps; a++) {
-                      double t = a * Math.PI * 2 / steps;
-                      float ux = (float) Math.cos(t), uy = (float) Math.sin(t);
-                      float last = r * 1.3f;
-                      for (float s = last; s - last <= Math.max(gap, 2); s++) {
-                          float px = cx + ux * s, py = cy + uy * s;
-                          if (isWhite(px, py) || isWhite(px - uy, py + ux) || isWhite(px + uy, py - ux)) {
-                              hits[a]++;
-                              last = s;
-                          }
-                      }
-                      end[a] = last;
-                      if (hits[a] > hits[top]) top = a;
-                  }
-                  if (hits[top] < r * 1.5f) { status = "Cue ball found, no guide line yet"; return; }
-                  float off = 0, weight = 0;
-                  for (int k = -6; k <= 6; k++) {
-                      int a = (top + k + steps) % steps;
-                      if (hits[a] >= hits[top] * 0.9f) { off += k * hits[a]; weight += hits[a]; }
-                  }
-                  double t = (top + off / weight) * Math.PI * 2 / steps;
-                  float ux = (float) Math.cos(t), uy = (float) Math.sin(t);
-                  float len = end[top] + val[3] / 2f;
-                  float gx = cx + ux * len, gy = cy + uy * len;
-                  status = "Tracking";
-
-                  // object ball = non-felt pixels just beyond the end of the guide line
-                  if (val[6] == 1) {
-                      int mode = 0;
-                      for (int i = 1; i < 4096; i++) if (hist[i] > hist[mode]) mode = i;
-                      int fr = (mode >> 8) * 16 + 8, fg = ((mode >> 4) & 15) * 16 + 8, fb = (mode & 15) * 16 + 8;
-                      float ox = 0, oy = 0;
-                      int n = 0, far = (int) (r * 3);
-                      for (int y = -far; y <= far; y++) {
-                          for (int x = -far; x <= far; x++) {
-                              float dist = (float) Math.sqrt(x * x + y * y);
-                              int ix = Math.round(gx) + x - x0, iy = Math.round(gy) + y - y0;
-                              if (dist < r * 1.1f || dist > far || x * ux + y * uy <= 0
-                                      || ix < 0 || iy < 0 || ix >= tw || iy >= th || white[iy * tw + ix]) continue;
-                              int c = rgb[iy * tw + ix];
-                              int diff = Math.abs((c >> 16) - fr) + Math.abs(((c >> 8) & 255) - fg) + Math.abs((c & 255) - fb);
-                              if (diff > 90) { ox += x; oy += y; n++; }
-                          }
-                      }
-                      float ol = (float) Math.hypot(ox, oy);
-                      if (n > r * r * 0.8f && ol > 0) {
-                          float vx = ox / ol, vy = oy / ol;
-                          objPath = path(gx + vx * 2 * r, gy + vy * 2 * r, vx, vy, r);
-                          aimPath = new float[]{cx * 2, cy * 2, gx * 2, gy * 2};
-                          return;
-                      }
-                  }
-                  aimPath = path(gx, gy, ux, uy, r);
-              }
-
-              // straight line with cushion bounces, returned in screen pixels
-              float[] path(float x, float y, float ux, float uy, float r) {
-                  float l = x0 + r, t = y0 + r, rt = x0 + tw - r, b = y0 + th - r;
-                  x = Math.max(l, Math.min(rt, x));
-                  y = Math.max(t, Math.min(b, y));
-                  ArrayList<Float> pts = new ArrayList<>();
-                  pts.add(x * 2);
-                  pts.add(y * 2);
-                  for (int i = 0; i <= val[4]; i++) {
-                      float sx = ux > 0 ? (rt - x) / ux : ux < 0 ? (l - x) / ux : 1e9f;
-                      float sy = uy > 0 ? (b - y) / uy : uy < 0 ? (t - y) / uy : 1e9f;
-                      float s = Math.min(sx, sy);
-                      x += ux * s;
-                      y += uy * s;
-                      pts.add(x * 2);
-                      pts.add(y * 2);
-                      if (sx <= sy) ux = -ux;
-                      if (sy <= sx) uy = -uy;
-                  }
-                  float[] out = new float[pts.size()];
-                  for (int i = 0; i < out.length; i++) out[i] = pts.get(i);
-                  return out;
-              }
+              // ---------- lines ----------
 
               class Board extends View {
                   final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
                   final int[] at = new int[2];
                   int held = -1;
+                  float dx, dy;
 
                   Board(Context c) { super(c); }
 
+                  // corners: 0 top left, 1 top right, 2 bottom right, 3 bottom left
+                  int ix(int k) { return k == 0 || k == 3 ? 0 : 2; }
+                  int iy(int k) { return k < 2 ? 1 : 3; }
+                  float px(int k) { return table[ix(k)] * metrics().widthPixels; }
+                  float py(int k) { return table[iy(k)] * metrics().heightPixels; }
+                  float hx(int k) { return px(k) + (ix(k) == 0 ? -dp(24) : dp(24)); }
+                  float hy(int k) { return py(k) + (iy(k) == 1 ? -dp(24) : dp(24)); }
+
                   public boolean onTouchEvent(MotionEvent e) {
-                      DisplayMetrics m = metrics();
                       float x = e.getRawX(), y = e.getRawY();
                       if (e.getAction() == MotionEvent.ACTION_DOWN) {
-                          float a = (float) Math.hypot(x - table[0] * m.widthPixels, y - table[1] * m.heightPixels);
-                          float b = (float) Math.hypot(x - table[2] * m.widthPixels, y - table[3] * m.heightPixels);
-                          held = Math.min(a, b) > 150 ? -1 : a < b ? 0 : 2;
-                      } else if (held >= 0 && e.getAction() == MotionEvent.ACTION_MOVE) {
-                          table[held] = x / m.widthPixels;
-                          table[held + 1] = y / m.heightPixels;
-                          SharedPreferences.Editor s = getSharedPreferences("s", 0).edit();
-                          for (int i = 0; i < 4; i++) s.putFloat("t" + i, table[i]);
-                          s.apply();
+                          held = -1;
+                          double best = dp(60);
+                          for (int k = 0; k < 4; k++) {
+                              double q = Math.hypot(x - hx(k), y - hy(k));
+                              if (q < best) { best = q; held = k; dx = px(k) - x; dy = py(k) - y; }
+                          }
+                      } else if (e.getAction() == MotionEvent.ACTION_MOVE && held >= 0) {
+                          DisplayMetrics m = metrics();
+                          float nx = (x + dx) / m.widthPixels, ny = (y + dy) / m.heightPixels;
+                          table[ix(held)] = ix(held) == 0 ? Math.max(0, Math.min(0.45f, nx)) : Math.max(0.55f, Math.min(1, nx));
+                          table[iy(held)] = iy(held) == 1 ? Math.max(0, Math.min(0.45f, ny)) : Math.max(0.55f, Math.min(1, ny));
                           invalidate();
+                      } else if (e.getAction() == MotionEvent.ACTION_UP) {
+                          held = -1;
+                          saveTable();
                       }
                       return true;
                   }
 
-                  void draw(Canvas c, float[] pts, int color) {
+                  void line(Canvas c, float[] pts, int color, boolean in) {
                       if (pts == null) return;
                       p.setStyle(Paint.Style.STROKE);
                       p.setStrokeCap(Paint.Cap.ROUND);
-                      p.setStrokeWidth(val[5]);
+                      for (int pass = 0; pass < 2; pass++) {
+                          p.setColor(pass == 0 ? 0x99000000 : color);
+                          p.setStrokeWidth(pass == 0 ? val[THICK] + 4 : val[THICK]);
+                          for (int i = 0; i + 3 < pts.length; i += 2)
+                              c.drawLine(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], p);
+                      }
+                      if (!in) return;
                       p.setColor(color);
-                      for (int i = 0; i + 3 < pts.length; i += 2)
-                          c.drawLine(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], p);
+                      p.setStrokeWidth(6);
+                      c.drawCircle(pts[pts.length - 2], pts[pts.length - 1], dp(12), p);
                   }
 
                   protected void onDraw(Canvas c) {
                       getLocationOnScreen(at);
                       c.translate(-at[0], -at[1]);
-                      float[] a = aimPath, o = objPath, q = cue;
-                      // never paint over the game's own guide line: skip the first segment
-                      if (a != null && a.length >= 4) {
-                          if (o == null) draw(c, a, CYAN);
-                          else {
-                              p.setStyle(Paint.Style.STROKE);
-                              p.setStrokeWidth(val[5]);
-                              p.setColor(CYAN);
-                              c.drawCircle(a[2], a[3], val[0], p);
-                          }
+                      Detector.Result r = shown;
+                      if (r != null && !borders) {
+                          if (val[CUE] == 1 || r.obj == null) line(c, r.cue, PINK, r.cueIn);
+                          line(c, r.obj, r.objIn ? GREEN : AMBER, r.objIn);
                       }
-                      draw(c, o, AMBER);
-                      if (!tuning) return;
-                      DisplayMetrics m = metrics();
-                      float l = table[0] * m.widthPixels, t = table[1] * m.heightPixels;
-                      float r = table[2] * m.widthPixels, b = table[3] * m.heightPixels;
+                      if (!borders) return;
                       p.setStyle(Paint.Style.STROKE);
                       p.setStrokeWidth(3);
-                      p.setColor(CYAN);
-                      c.drawRect(l, t, r, b, p);
-                      if (q != null) c.drawCircle(q[0], q[1], val[0] + 6, p);
+                      p.setColor(PINK);
+                      c.drawRect(px(0), py(0), px(2), py(2), p);
+                      for (int k = 0; k < 4; k++) c.drawLine(px(k), py(k), hx(k), hy(k), p);
                       p.setStyle(Paint.Style.FILL);
-                      c.drawCircle(l, t, 28, p);
-                      c.drawCircle(r, b, 28, p);
+                      for (int k = 0; k < 4; k++) c.drawCircle(hx(k), hy(k), dp(13), p);
+                      p.setColor(Color.WHITE);
+                      p.setTextSize(dp(15));
+                      p.setTextAlign(Paint.Align.CENTER);
+                      p.setShadowLayer(6, 0, 0, Color.BLACK);
+                      c.drawText("Line the box up with the inside edge of the cushions", (px(0) + px(2)) / 2, (py(0) + py(2)) / 2, p);
+                      p.clearShadowLayer();
                   }
+              }
+          }
+          EOF
+          cat > src/main/java/com/aim/Detector.java <<'EOF'
+          package com.aim;
+          import java.util.ArrayList;
+
+          /** Finds the game's own aiming ring and guide lines. Plain Java, no Android classes. */
+          public class Detector {
+              public static class Result {
+                  public String status = "";
+                  public boolean ok, objIn, cueIn;
+                  public float gx, gy, vx, vy, cutDeg;
+                  public float[] obj, cue; // x,y pairs in screen pixels
+              }
+
+              // settings, in screen pixels
+              public float l, t, r, b, R = 22;
+              public int level = 225, bounces = 1;
+
+              byte[] d;
+              int stride, w, h;
+              float pgx, pgy;
+              double pang = 99;
+
+              boolean white(float fx, float fy) {
+                  int x = (int) (fx + 0.5f), y = (int) (fy + 0.5f);
+                  if (x < 0 || y < 0 || x >= w || y >= h) return false;
+                  int o = y * stride + x * 4;
+                  int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
+                  int lo = Math.min(p, Math.min(q, s));
+                  return lo >= level && Math.max(p, Math.max(q, s)) - lo <= 16;
+              }
+
+              boolean light(float fx, float fy) {
+                  int x = (int) (fx + 0.5f), y = (int) (fy + 0.5f);
+                  if (x < 0 || y < 0 || x >= w || y >= h) return false;
+                  int o = y * stride + x * 4;
+                  int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
+                  int lo = Math.min(p, Math.min(q, s));
+                  return lo >= 140 && Math.max(p, Math.max(q, s)) - lo <= 75;
+              }
+
+              static final int N = 48;
+              static final float[] CO = new float[N], SI = new float[N];
+              static {
+                  for (int i = 0; i < N; i++) {
+                      // visit angles in a scattered order so misses show up early
+                      double a = (i * 17 % N) * 2 * Math.PI / N;
+                      CO[i] = (float) Math.cos(a);
+                      SI[i] = (float) Math.sin(a);
+                  }
+              }
+
+              float ring(float x, float y, float rad, float need) {
+                  int miss = 0, max = (int) (N * (1 - need));
+                  for (int i = 0; i < N; i++)
+                      if (!white(x + CO[i] * rad, y + SI[i] * rad) && ++miss > max) return 0;
+                  int in = 0, out = 0;
+                  for (int i = 0; i < N; i++) {
+                      if (white(x + CO[i] * R * 0.62f, y + SI[i] * R * 0.62f)) in++;
+                      if (white(x + CO[i] * R * 1.32f, y + SI[i] * R * 1.32f)) out++;
+                  }
+                  if (in > N * 0.35f || out > N * 0.35f) return 0;
+                  return 1 - miss / (float) N;
+              }
+
+              /** Distance at which the white line starting near s0 ends, or 0 if there is none. */
+              float run(float x, float y, float ux, float uy, float s0) {
+                  float last = 0;
+                  int hit = 0;
+                  for (float s = s0; s < 4000; s++) {
+                      if (white(x + ux * s, y + uy * s)) { last = s; hit++; }
+                      else if (s - Math.max(last, s0) > 5) break;
+                  }
+                  return hit > (last - s0) * 0.7f ? last : 0;
+              }
+
+              /** Corrects a line's angle using the middle of the white stroke along its length. */
+              double fit(float x, float y, double ang, float s0, float s1) {
+                  for (int pass = 0; pass < 2; pass++) {
+                      float ux = (float) Math.cos(ang), uy = (float) Math.sin(ang);
+                      double n = 0, a = 0, c = 0, aa = 0, ac = 0;
+                      for (float s = s0; s <= s1; s++) {
+                          float sum = 0;
+                          int k = 0;
+                          for (float q = -5; q <= 5; q += 0.5f)
+                              if (white(x + ux * s - uy * q, y + uy * s + ux * q)) { sum += q; k++; }
+                          if (k < 3 || k > 16) continue;
+                          double o = sum / k;
+                          n++; a += s; c += o; aa += s * s; ac += s * o;
+                      }
+                      double den = n * aa - a * a;
+                      if (n < 8 || den <= 0) return ang;
+                      ang += Math.atan((n * ac - a * c) / den);
+                  }
+                  return ang;
+              }
+
+              static double wrap(double a) {
+                  while (a > Math.PI) a -= 2 * Math.PI;
+                  while (a < -Math.PI) a += 2 * Math.PI;
+                  return a;
+              }
+
+              public Result detect(byte[] data, int stride, int w, int h) {
+                  this.d = data; this.stride = stride; this.w = w; this.h = h;
+                  Result res = new Result();
+                  if (r - l < 10 * R || b - t < 8 * R) { res.status = "Borders are too small"; return res; }
+
+                  // 1. the ghost ball ring
+                  float best = 0, gx = 0, gy = 0, rad = R * 0.96f;
+                  for (float y = t + R * 0.6f; y <= b - R * 0.6f; y += 2)
+                      for (float x = l + R * 0.6f; x <= r - R * 0.6f; x += 2)
+                          for (int k = -1; k <= 1; k++) {
+                              float f = ring(x, y, R * 0.96f + k * 1.5f, Math.max(0.72f, best));
+                              if (f > best) { best = f; gx = x; gy = y; rad = R * 0.96f + k * 1.5f; }
+                          }
+                  if (best == 0) { res.status = "Waiting for the aiming ring"; return res; }
+                  for (int pass = 0; pass < 6; pass++) {
+                      double sx = 0, sy = 0, sr = 0;
+                      int n = 0;
+                      for (int i = 0; i < 180; i++) {
+                          double a = i * Math.PI / 90;
+                          float c = (float) Math.cos(a), s = (float) Math.sin(a), sum = 0;
+                          int k = 0;
+                          for (float q = -6; q <= 6; q += 0.5f)
+                              if (white(gx + c * (rad + q), gy + s * (rad + q))) { sum += q; k++; }
+                          if (k < 3 || k > 16) continue;
+                          double e = sum / k;
+                          sx += e * c; sy += e * s; sr += e; n++;
+                      }
+                      if (n < 60) break;
+                      gx += 2 * sx / n; gy += 2 * sy / n; rad += sr / n;
+                  }
+
+                  // 2. the aim line, which ends in the middle of the cue ball
+                  double aim = 0;
+                  float far = 0;
+                  for (int i = 0; i < 1440; i++) {
+                      double a = i * Math.PI / 720;
+                      float c = (float) Math.cos(a), s = (float) Math.sin(a);
+                      float e = run(gx, gy, c, s, R * 1.25f);
+                      if (e < R * 1.25f + 4 || e <= far) continue;
+                      int lit = 0;
+                      for (int k = 0; k < N; k++)
+                          if (light(gx + c * e + CO[k] * R * 0.6f, gy + s * e + SI[k] * R * 0.6f)) lit++;
+                      if (lit >= N * 0.8f) { far = e; aim = a; }
+                  }
+                  if (far == 0) { res.status = "Ring found, cue ball line not clear"; return res; }
+                  aim = fit(gx, gy, aim, R * 1.35f, far - 3);
+                  double dir = aim + Math.PI;
+
+                  // 3. object ball line and cue ball line are always at right angles: search for both together
+                  float top = 0;
+                  double sum = 0;
+                  int cnt = 0;
+                  for (int i = -356; i <= 356; i++) {
+                      double a = i * Math.PI / 720;
+                      float s = score(gx, gy, dir + a, i);
+                      if (s > top + 3) { top = s; sum = a; cnt = 1; }
+                      else if (cnt > 0 && s >= top - 3 && Math.abs(a - sum / cnt) < 0.08) { sum += a; cnt++; if (s > top) top = s; }
+                  }
+                  boolean cushion = gx < l + R + 5 || gx > r - R - 5 || gy < t + R + 5 || gy > b - R - 5;
+                  res.gx = gx; res.gy = gy;
+                  if (top < R * 1.6f) {
+                      if (!cushion) { res.status = "Ring found, ball line not clear"; return res; }
+                      res.ok = true;
+                      res.status = "Tracking cushion shot";
+                      res.vx = (float) Math.cos(dir); res.vy = (float) Math.sin(dir);
+                      float[] in = new float[1];
+                      res.cue = path(gx, gy, res.vx, res.vy, R * 1.6f, in);
+                      res.cueIn = in[0] > 0;
+                      pang = 99;
+                      return res;
+                  }
+                  double off = sum / cnt, v = dir + off;
+                  double side = off > 0 ? -Math.PI / 2 : Math.PI / 2;
+                  float oe = objEnd(gx, gy, v), ce = cueEnd(gx, gy, v + side);
+                  float ol = Math.max(0, oe - 2 * R), cl = Math.max(0, ce - R * 1.3f);
+                  double wo = ol < R * 0.7f ? 0 : ol * ol * ol, wc = cl < R * 0.7f ? 0 : cl * cl * cl;
+                  double fo = wo > 0 ? wrap(fit(gx, gy, v, 2 * R + 2, oe - 3) - v) : 0;
+                  double fc = wc > 0 ? wrap(fit(gx, gy, v + side, R * 1.4f, ce - 3) - v - side) : 0;
+                  if (Math.abs(fo) > 0.06) wo = 0;
+                  if (Math.abs(fc) > 0.06) wc = 0;
+                  if (wo + wc > 0) v += (fo * wo + fc * wc) / (wo + wc);
+
+                  // calm small jitter, follow real movement at once
+                  if (Math.hypot(gx - pgx, gy - pgy) < 1.2 && Math.abs(wrap(v - pang)) < 0.007) {
+                      gx = pgx + (gx - pgx) * 0.4f;
+                      gy = pgy + (gy - pgy) * 0.4f;
+                      v = pang + wrap(v - pang) * 0.4;
+                  }
+                  pgx = gx; pgy = gy; pang = v;
+
+                  res.ok = true;
+                  res.status = "Tracking";
+                  res.gx = gx; res.gy = gy;
+                  res.vx = (float) Math.cos(v); res.vy = (float) Math.sin(v);
+                  res.cutDeg = (float) Math.toDegrees(Math.abs(wrap(v - dir)));
+                  float[] in = new float[1];
+                  res.obj = path(gx + res.vx * 2 * R, gy + res.vy * 2 * R, res.vx, res.vy, Math.max(R * 1.2f, ol + 7), in);
+                  res.objIn = in[0] > 0;
+                  if (res.cutDeg > 2) {
+                      in[0] = 0;
+                      res.cue = path(gx, gy, (float) Math.cos(v + side), (float) Math.sin(v + side), Math.max(R * 1.4f, ce + 7), in);
+                      res.cueIn = in[0] > 0;
+                  }
+                  return res;
+              }
+
+              float objEnd(float gx, float gy, double v) {
+                  return run(gx, gy, (float) Math.cos(v), (float) Math.sin(v), 2 * R + 2);
+              }
+
+              /** End of the cue ball's line. White patches on a ball are wider than a line, so they are refused. */
+              float cueEnd(float gx, float gy, double v) {
+                  float c = (float) Math.cos(v), s = (float) Math.sin(v), e = run(gx, gy, c, s, R * 1.3f);
+                  if (e == 0) return 0;
+                  int wide = 0;
+                  for (float q = R * 1.35f; q < R * 2; q += 2)
+                      for (int k = -7; k <= 7; k += 14)
+                          if (white(gx + c * q - s * k, gy + s * q + c * k)) wide++;
+                  return wide > 2 ? 0 : e;
+              }
+
+              float score(float gx, float gy, double v, int side) {
+                  float s = Math.max(0, objEnd(gx, gy, v) - 2 * R);
+                  double c = v + (side > 0 ? -Math.PI / 2 : Math.PI / 2);
+                  return s + Math.max(0, cueEnd(gx, gy, c) - R * 1.3f);
+              }
+
+              /** Follows a ball to a pocket or off the cushions. The first `skip` pixels are not drawn. */
+              float[] path(float x, float y, float ux, float uy, float skip, float[] in) {
+                  float x0 = l + R, y0 = t + R, x1 = r - R, y1 = b - R, mid = (l + r) / 2, k = R * 1.28f, q = 0.70711f;
+                  float[][] pockets = { // mouth centre, outward direction, half width
+                      {l + k, t + k, -q, -q, 1.82f}, {r - k, t + k, q, -q, 1.82f}, {l + k, b - k, -q, q, 1.82f},
+                      {r - k, b - k, q, q, 1.82f}, {mid, t, 0, -1, 1.9f}, {mid, b, 0, 1, 1.9f}};
+                  x = Math.max(x0, Math.min(x1, x));
+                  y = Math.max(y0, Math.min(y1, y));
+                  ArrayList<Float> pts = new ArrayList<>();
+                  for (int i = 0; i <= bounces; i++) {
+                      float sx = ux > 1e-6f ? (x1 - x) / ux : ux < -1e-6f ? (x0 - x) / ux : 1e9f;
+                      float sy = uy > 1e-6f ? (y1 - y) / uy : uy < -1e-6f ? (y0 - y) / uy : 1e9f;
+                      float s = Math.max(0, Math.min(sx, sy));
+                      boolean drop = false;
+                      for (float[] p : pockets) {
+                          float out = ux * p[2] + uy * p[3];
+                          if (out < 0.2f) continue;
+                          float z = ((p[0] - x) * p[2] + (p[1] - y) * p[3]) / out;
+                          float lat = Math.abs((x + ux * z - p[0]) * p[3] - (y + uy * z - p[1]) * p[2]);
+                          if (z > -R && z < s + 4 * R && lat < R * (p[4] - 0.9f / out)) {
+                              s = Math.max(0, z) + R;
+                              drop = true;
+                              break;
+                          }
+                      }
+                      if (i > 0 || s > skip) {
+                          if (pts.isEmpty()) { pts.add(x + ux * skip); pts.add(y + uy * skip); }
+                          pts.add(x + ux * s);
+                          pts.add(y + uy * s);
+                      } else {
+                          pts.add(x + ux * s);
+                          pts.add(y + uy * s);
+                      }
+                      x += ux * s;
+                      y += uy * s;
+                      if (drop) { in[0] = 1; break; }
+                      if (sx <= sy) ux = -ux;
+                      if (sy <= sx) uy = -uy;
+                  }
+                  float[] o = new float[pts.size()];
+                  for (int i = 0; i < o.length; i++) o[i] = pts.get(i);
+                  return o;
               }
           }
           EOF
