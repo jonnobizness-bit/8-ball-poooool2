@@ -32,7 +32,7 @@ jobs:
           android {
               namespace 'com.aim'
               compileSdk 34
-              defaultConfig { applicationId 'com.aim'; minSdk 30; targetSdk 34; versionCode 3; versionName '3.0' }
+              defaultConfig { applicationId 'com.aim'; minSdk 30; targetSdk 34; versionCode 4; versionName '4.0' }
               compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
               signingConfigs {
                   debug { storeFile file('sign.jks'); storePassword 'android'; keyAlias 'aim'; keyPassword 'android' }
@@ -109,16 +109,19 @@ jobs:
 
           public class Overlay extends Service {
               static final int PINK = 0xFFFF4FD8, AMBER = 0xFFFFC400, GREEN = 0xFF3DDC84, DARK = 0xF2171C24, SOFT = 0xFF2A323D;
-              static final int SIZE = 0, WHITE = 1, BOUNCE = 2, THICK = 3, CUE = 4;
-              static final String[] NAMES = {"Ball size", "White level", "Cushion bounces", "Line thickness", "Show cue ball path"};
-              static final int[] MIN = {14, 170, 0, 2, 0};
-              static final int[] MAX = {36, 250, 4, 12, 1};
-              static final int[] DEF = {22, 225, 1, 5, 1};
+              static final int SIZE = 0, WHITE = 1, BOUNCE = 2, THICK = 3, CUE = 4, POWER = 5, FORCE = 6, SPIN = 7;
+              static final String[] NAMES = {"Ball size", "White level", "Cushion bounces shown", "Line thickness", "Show cue ball path",
+                      "Power shown before you pull (%)", "Your cue's Force", "Your cue's Spin"};
+              static final String[] KEYS = {"v0", "v1", "rails", "v3", "v4", "power", "force", "spin"};
+              static final int[] MIN = {14, 170, 0, 2, 0, 5, 0, 0};
+              static final int[] MAX = {36, 250, 6, 12, 1, 100, 12, 12};
+              static final int[] DEF = {22, 225, 4, 5, 1, 50, 9, 8};
               static final float[] EDGE = {440 / 2340f, 255 / 1080f, 1898 / 2340f, 985 / 1080f};
 
               final int[] val = DEF.clone();
               final float[] table = EDGE.clone();
-              volatile Detector.Result shown;
+              volatile Engine.View shown;
+              volatile long shownAt;
               volatile String status = "Starting";
               volatile boolean live;
               boolean borders;
@@ -128,17 +131,27 @@ jobs:
               Context themed;
               Board board;
               LinearLayout bar, panel;
-              TextView dot, statusView;
+              TextView dot, statusView, infoView;
               WindowManager.LayoutParams full, barAt, panelAt;
               MediaProjection projection;
               VirtualDisplay display;
               ImageReader reader;
               HandlerThread thread;
               Handler worker;
-              final Detector detector = new Detector();
-              byte[] data = new byte[0];
-              int sw, sh;
-              long lastGood;
+              final Engine engine = new Engine();
+              final Balls balls = new Balls();
+              final Gauge gauge = new Gauge();
+              HandlerThread ballThread;
+              Handler finder, main;
+              byte[] data = new byte[0], copy = new byte[0];
+              int sw, sh, stride, ox, oy;   // data holds only the table, starting at ox, oy
+              boolean have;                 // data holds a frame
+              volatile boolean looking, tuning;
+              long lastFrame, lastGood, changed;
+              int saved;
+              volatile String accuracy = "";
+              // measured on this phone
+              volatile float work, delay, rate;
 
               public IBinder onBind(Intent i) { return null; }
 
@@ -152,8 +165,16 @@ jobs:
                   startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
 
                   prefs = getSharedPreferences("v3", 0);
-                  for (int i = 0; i < val.length; i++) val[i] = prefs.getInt("v" + i, DEF[i]);
+                  for (int i = 0; i < val.length; i++) val[i] = prefs.getInt(KEYS[i], DEF[i]);
                   for (int i = 0; i < 4; i++) table[i] = prefs.getFloat("t" + i, EDGE[i]);
+                  main = new Handler(Looper.getMainLooper());
+                  engine.shots.load(prefs.getString("shots", ""));
+                  try {
+                      double[] c = Shots.split(prefs.getString("fit", "x"));
+                      if (c.length == Sim.COUNT) engine.constants = c;
+                  } catch (Exception e) { /* keep the starting values */ }
+                  gauge.travel = prefs.getFloat("travel", 480);
+                  accuracy = Shots.report(engine.shots.all(), engine.constants);
 
                   wm = (WindowManager) getSystemService(WINDOW_SERVICE);
                   themed = new ContextThemeWrapper(this, android.R.style.Theme_Material);
@@ -177,16 +198,22 @@ jobs:
                   projection.registerCallback(new MediaProjection.Callback() {
                       public void onStop() { stopSelf(); }
                   }, new Handler(Looper.getMainLooper()));
-                  thread = new HandlerThread("see");
+                  ballThread = new HandlerThread("balls", android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                  ballThread.start();
+                  finder = new Handler(ballThread.getLooper());
+                  thread = new HandlerThread("see", android.os.Process.THREAD_PRIORITY_DISPLAY);
                   thread.start();
                   worker = new Handler(thread.getLooper());
-                  worker.post(loop);
+                  worker.post(tick);
+                  main.post(refresh);
                   return START_NOT_STICKY;
               }
 
               public void onDestroy() {
                   if (worker != null) worker.removeCallbacksAndMessages(null);
+                  if (main != null) main.removeCallbacksAndMessages(null);
                   if (thread != null) thread.quitSafely();
+                  if (ballThread != null) ballThread.quitSafely();
                   if (display != null) display.release();
                   if (projection != null) projection.stop();
                   if (panel != null) wm.removeView(panel);
@@ -298,7 +325,7 @@ jobs:
                   if (panel == null) return;
                   wm.removeView(panel);
                   panel = null;
-                  statusView = null;
+                  statusView = infoView = null;
               }
 
               void openPanel() {
@@ -324,6 +351,8 @@ jobs:
                   list.setOrientation(LinearLayout.VERTICAL);
                   statusView = text(status, live ? GREEN : AMBER, 13);
                   list.addView(statusView);
+                  infoView = text(info(), Color.LTGRAY, 12);
+                  list.addView(infoView);
                   for (int i = 0; i < val.length; i++) row(list, i);
                   LinearLayout buttons = new LinearLayout(themed);
                   buttons.setPadding(0, dp(12), 0, 0);
@@ -331,15 +360,36 @@ jobs:
                   move.setBackground(round(SOFT, 12));
                   buttons.addView(move);
                   buttons.addView(chip("Reset all", Color.LTGRAY, () -> {
-                      for (int i = 0; i < val.length; i++) { val[i] = DEF[i]; prefs.edit().putInt("v" + i, val[i]).apply(); }
+                      for (int i = 0; i < val.length; i++) { val[i] = DEF[i]; prefs.edit().putInt(KEYS[i], val[i]).apply(); }
                       closePanel();
                       openPanel();
                   }));
                   list.addView(buttons);
+                  LinearLayout more = new LinearLayout(themed);
+                  more.addView(chip("Copy shot log", Color.LTGRAY, () -> {
+                      String log = "constants " + Shots.join(engine.constants) + "\n" + info() + "\n" + engine.shots.save();
+                      ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Aim Lines shots", log));
+                      Toast.makeText(this, "Shot log copied", Toast.LENGTH_SHORT).show();
+                  }));
+                  more.addView(chip("Forget shots", Color.LTGRAY, () -> {
+                      engine.shots.load("");
+                      engine.constants = Sim.DEF.clone();
+                      accuracy = Shots.report(engine.shots.all(), engine.constants);
+                      prefs.edit().remove("shots").remove("fit").apply();
+                  }));
+                  list.addView(more);
                   ScrollView scroll = new ScrollView(themed);
                   scroll.addView(list);
                   panel.addView(scroll, new LinearLayout.LayoutParams(-1, Math.min(dp(330), m.heightPixels - dp(90))));
                   wm.addView(panel, panelAt);
+              }
+
+              String info() {
+                  return (gauge.power < 0 ? "Power slider: not readable" : "Power slider: " + Math.round(gauge.power * 100) + "%")
+                          + ", spin: " + Math.round(gauge.side * 100) + " side, " + Math.round(gauge.top * 100) + " top"
+                          + "\nBalls found: " + engine.table.n
+                          + "\nSpeed: " + Math.round(rate) + " frames/s, " + Math.round(work) + " ms work, " + Math.round(delay) + " ms behind"
+                          + "\n" + accuracy + (tuning ? " (tuning now)" : "");
               }
 
               String shownValue(int k) { return k == CUE ? (val[k] == 1 ? "On" : "Off") : "" + val[k]; }
@@ -358,7 +408,7 @@ jobs:
                       public void onProgressChanged(SeekBar b, int p, boolean user) {
                           val[k] = MIN[k] + p;
                           value.setText(shownValue(k));
-                          prefs.edit().putInt("v" + k, val[k]).apply();
+                          prefs.edit().putInt(KEYS[k], val[k]).apply();
                           board.invalidate();
                       }
                       public void onStartTrackingTouch(SeekBar b) {}
@@ -381,85 +431,185 @@ jobs:
 
               // ---------- watching the screen ----------
 
-              final Runnable loop = new Runnable() {
+              /** Runs several times a second: keeps the ball finder fed and covers moments when the screen is still. */
+              final Runnable tick = new Runnable() {
                   public void run() {
                       try {
-                          see();
+                          capture();
+                          if (have) {
+                              if (System.nanoTime() - lastFrame > 100e6) process(System.nanoTime(), false);
+                              look();
+                          }
                       } catch (Exception e) {
-                          status = "Error: " + e;
-                          live = false;
+                          fail(e);
                       }
-                      // hold the lines through a missed frame or two, then clear them
-                      if (!live && SystemClock.uptimeMillis() - lastGood > 250) shown = null;
-                      board.post(refresh);
-                      worker.postDelayed(this, 25);
+                      worker.postDelayed(this, 150);
                   }
               };
 
               final Runnable refresh = new Runnable() {
-                  Detector.Result drawn;
                   public void run() {
                       dot.setTextColor(live ? GREEN : Color.GRAY);
-                      if (statusView != null && !status.contentEquals(statusView.getText())) {
-                          statusView.setText(status);
+                      if (statusView != null) {
+                          put(statusView, status);
                           statusView.setTextColor(live ? GREEN : AMBER);
+                          put(infoView, info());
                       }
-                      if (drawn != shown) {
-                          drawn = shown;
-                          board.invalidate();
-                      }
+                      main.postDelayed(this, 300);
                   }
               };
 
-              void see() {
+              static void put(TextView t, String s) { if (!s.contentEquals(t.getText())) t.setText(s); }
+
+              void fail(Exception e) {
+                  status = "Error: " + e;
+                  live = false;
+              }
+
+              void capture() {
                   DisplayMetrics m = metrics();
                   int w = m.widthPixels, h = m.heightPixels;
-                  if (w != sw || h != sh) {
-                      sw = w;
-                      sh = h;
-                      ImageReader old = reader;
-                      reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
-                      if (display == null) {
-                          display = projection.createVirtualDisplay("aim", w, h, m.densityDpi,
-                                  DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, worker);
-                      } else {
-                          display.resize(w, h, m.densityDpi);
-                          display.setSurface(reader.getSurface());
-                      }
-                      if (old != null) old.close();
+                  if (w == sw && h == sh) return;
+                  sw = w;
+                  sh = h;
+                  have = false;
+                  ImageReader old = reader;
+                  reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
+                  reader.setOnImageAvailableListener(this::arrived, worker);
+                  if (display == null) {
+                      display = projection.createVirtualDisplay("aim", w, h, m.densityDpi,
+                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, worker);
+                  } else {
+                      display.resize(w, h, m.densityDpi);
+                      display.setSurface(reader.getSurface());
                   }
+                  if (old != null) old.close();
                   if (w < h) {
                       live = false;
+                      shown = null;
+                      board.postInvalidate();
                       status = "Open your game to start";
-                      return;
                   }
-                  Image img = reader.acquireLatestImage();
-                  if (img == null) return;
-                  int stride;
-                  try {
+              }
+
+              /** A new frame. Older unread ones are thrown away, so work never queues up. */
+              void arrived(ImageReader from) {
+                  if (from != reader) return;
+                  try (Image img = from.acquireLatestImage()) {
+                      if (img == null || sw < sh || img.getWidth() != sw) return;
                       Image.Plane plane = img.getPlanes()[0];
-                      stride = plane.getRowStride();
                       ByteBuffer buf = plane.getBuffer();
-                      int need = stride * h;
-                      if (data.length < need) data = new byte[need];
-                      buf.get(data, 0, Math.min(need, buf.remaining()));
-                  } finally {
-                      img.close();
+                      int row = plane.getRowStride();
+                      int x0 = Math.max(0, (int) (table[0] * sw) - 8), x1 = Math.min(sw, (int) (table[2] * sw) + 8);
+                      int y0 = Math.max(0, (int) (table[1] * sh) - 8), y1 = Math.min(sh, (int) (table[3] * sh) + 8);
+                      stride = (x1 - x0) * 4;
+                      ox = x0;
+                      oy = y0;
+                      int need = stride * (y1 - y0);
+                      if (data.length != need) data = new byte[need];
+                      for (int y = y0; y < y1; y++) {
+                          buf.position(y * row + x0 * 4);
+                          buf.get(data, (y - y0) * stride, stride);
+                      }
+                      gauge.read(buf, row, sw, sh);
+                      have = true;
+                      long now = System.nanoTime(), stamp = img.getTimestamp();
+                      if (now - lastFrame < 500e6) rate += (1e9f / Math.max(1, now - lastFrame) - rate) * 0.05f;
+                      lastFrame = now;
+                      process(stamp > now - 1e9 && stamp <= now ? stamp : now, true);
+                      work += ((System.nanoTime() - now) / 1e6f - work) * 0.05f;
+                  } catch (Exception e) {
+                      fail(e);
                   }
-                  detector.l = table[0] * w;
-                  detector.t = table[1] * h;
-                  detector.r = table[2] * w;
-                  detector.b = table[3] * h;
-                  detector.R = val[SIZE] * h / 1080f;
-                  detector.level = val[WHITE];
-                  detector.bounces = val[BOUNCE];
-                  Detector.Result r = detector.detect(data, stride, w, h);
-                  status = r.status;
-                  live = r.ok;
-                  if (r.ok) {
-                      shown = r;
-                      lastGood = SystemClock.uptimeMillis();
+              }
+
+              void process(long stamp, boolean fresh) {
+                  long now = System.nanoTime();
+                  Detector d = engine.det;
+                  d.l = table[0] * sw;
+                  d.t = table[1] * sh;
+                  d.r = table[2] * sw;
+                  d.b = table[3] * sh;
+                  d.R = val[SIZE] * sh / 1080f;
+                  d.level = val[WHITE];
+                  d.ox = ox;
+                  d.oy = oy;
+                  engine.maxRails = val[BOUNCE];
+                  engine.planned = val[POWER] / 100.0;
+                  engine.force = val[FORCE];
+                  engine.spin = val[SPIN];
+                  Engine.View v = engine.frame(data, stride, stride / 4, data.length / stride, gauge.power, gauge.side, gauge.top, now);
+                  status = engine.status;
+                  live = engine.live;
+                  if (live) lastGood = now;
+                  else if (now - lastGood > 250e6) v = null; // hold through short misses, then clear
+                  if (v != shown) {
+                      shown = v;
+                      shownAt = fresh ? stamp : 0;
+                      board.postInvalidateOnAnimation();
                   }
+                  if (engine.recorded != saved) {
+                      saved = engine.recorded;
+                      learn();
+                  }
+              }
+
+              /** Hands a copy of the table to the ball finder's own thread. */
+              void look() {
+                  if (looking) return;
+                  looking = true;
+                  if (copy.length != data.length) copy = new byte[data.length];
+                  System.arraycopy(data, 0, copy, 0, data.length);
+                  Detector d = engine.det;
+                  float l = d.l, t = d.t, r = d.r, b = d.b, R = d.R;
+                  int st = stride, x = ox, y = oy;
+                  finder.post(() -> {
+                      try {
+                          int before = balls.version;
+                          balls.look(copy, st, x, y, l, t, r, b, R);
+                          Engine.Table n = new Engine.Table();
+                          n.x = new float[Balls.MAX];
+                          n.y = new float[Balls.MAX];
+                          n.color = new int[Balls.MAX];
+                          for (int i = 0; i < balls.n; i++) {
+                              if (balls.seen[i] < 2) continue;
+                              n.x[n.n] = balls.x[i];
+                              n.y[n.n] = balls.y[i];
+                              n.color[n.n++] = balls.color[i];
+                          }
+                          if (balls.version != before || n.n != engine.table.n) changed = System.nanoTime();
+                          n.version = balls.version * 32 + n.n;
+                          n.at = changed;
+                          engine.table = n;
+                      } catch (Exception e) {
+                          fail(e);
+                      }
+                      looking = false;
+                  });
+              }
+
+              /** After a recorded shot: save it, and every few shots fit the physics again. */
+              void learn() {
+                  Shots.Shot[] all = engine.shots.all();
+                  prefs.edit().putString("shots", engine.shots.save()).putFloat("travel", (float) gauge.travel).apply();
+                  accuracy = Shots.report(all, engine.constants);
+                  if (tuning || all.length < Shots.NEED || all.length % 4 != 0) return;
+                  tuning = true;
+                  Thread t = new Thread(() -> {
+                      android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST);
+                      try {
+                          double[] c = Shots.fit(all, engine.constants);
+                          if (c != null && engine.shots.all().length > 0) {
+                              engine.constants = c;
+                              prefs.edit().putString("fit", Shots.join(c)).apply();
+                          }
+                          accuracy = Shots.report(engine.shots.all(), engine.constants);
+                      } catch (Exception e) {
+                          accuracy = "Tuning failed: " + e;
+                      }
+                      tuning = false;
+                  });
+                  t.start();
               }
 
               // ---------- lines ----------
@@ -502,29 +652,49 @@ jobs:
                       return true;
                   }
 
-                  void line(Canvas c, float[] pts, int color, boolean in) {
-                      if (pts == null) return;
+                  final Path cue = new Path(), end = new Path(), rings = new Path();
+                  Engine.View built;
+
+                  void build(Path path, float[] pts) {
+                      path.rewind();
+                      boolean on = false;
+                      for (int i = 0; i + 1 < pts.length; i += 2) {
+                          if (Float.isNaN(pts[i])) { on = false; continue; }
+                          if (on) path.lineTo(pts[i], pts[i + 1]);
+                          else path.moveTo(pts[i], pts[i + 1]);
+                          on = true;
+                      }
+                  }
+
+                  void line(Canvas c, Path path, int color, float width) {
                       p.setStyle(Paint.Style.STROKE);
                       p.setStrokeCap(Paint.Cap.ROUND);
-                      for (int pass = 0; pass < 2; pass++) {
-                          p.setColor(pass == 0 ? 0x99000000 : color);
-                          p.setStrokeWidth(pass == 0 ? val[THICK] + 4 : val[THICK]);
-                          for (int i = 0; i + 3 < pts.length; i += 2)
-                              c.drawLine(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], p);
-                      }
-                      if (!in) return;
+                      p.setStrokeJoin(Paint.Join.ROUND);
+                      p.setColor(0x99000000);
+                      p.setStrokeWidth(width + 4);
+                      c.drawPath(path, p);
                       p.setColor(color);
-                      p.setStrokeWidth(6);
-                      c.drawCircle(pts[pts.length - 2], pts[pts.length - 1], dp(12), p);
+                      p.setStrokeWidth(width);
+                      c.drawPath(path, p);
                   }
 
                   protected void onDraw(Canvas c) {
                       getLocationOnScreen(at);
                       c.translate(-at[0], -at[1]);
-                      Detector.Result r = shown;
-                      if (r != null && !borders) {
-                          if (val[CUE] == 1 || r.obj == null) line(c, r.cue, PINK, r.cueIn);
-                          line(c, r.obj, r.objIn ? GREEN : AMBER, r.objIn);
+                      Engine.View v = shown;
+                      if (v != null && !borders) {
+                          if (v != built) {
+                              built = v;
+                              build(cue, v.cue);
+                              build(end, v.end);
+                              build(rings, v.rings);
+                              if (shownAt > 0) delay += ((System.nanoTime() - shownAt) / 1e6f - delay) * 0.05f;
+                          }
+                          if (val[CUE] == 1) {
+                              line(c, cue, PINK, val[THICK]);
+                              line(c, end, PINK, v.scratch ? 6 : 3);
+                          }
+                          line(c, rings, GREEN, 6);
                       }
                       if (!borders) return;
                       p.setStyle(Paint.Style.STROKE);
@@ -546,28 +716,30 @@ jobs:
           EOF
           cat > src/main/java/com/aim/Detector.java <<'EOF'
           package com.aim;
-          import java.util.ArrayList;
 
           /** Finds the game's own aiming ring and guide lines. Plain Java, no Android classes. */
           public class Detector {
               public static class Result {
                   public String status = "";
-                  public boolean ok, objIn, cueIn;
-                  public float gx, gy, vx, vy, cutDeg;
-                  public float[] obj, cue; // x,y pairs in screen pixels
+                  public boolean ok, hit;        // hit: the ring is touching an object ball
+                  public float gx, gy;           // ring centre: where the cue ball is at contact
+                  public float cx, cy;           // cue ball
+                  public double aim, line;       // aim direction, object ball direction (radians)
+                  public float cutDeg, aimEnd, objEnd, cueEnd; // lengths of the game's own lines from the ring
+                  public double cueLine;
               }
 
               // settings, in screen pixels
               public float l, t, r, b, R = 22;
-              public int level = 225, bounces = 1;
+              public int level = 225;
 
               byte[] d;
               int stride, w, h;
-              float pgx, pgy;
-              double pang = 99;
+
+              public int ox, oy; // screen position of the first pixel in the data
 
               boolean white(float fx, float fy) {
-                  int x = (int) (fx + 0.5f), y = (int) (fy + 0.5f);
+                  int x = (int) (fx + 0.5f) - ox, y = (int) (fy + 0.5f) - oy;
                   if (x < 0 || y < 0 || x >= w || y >= h) return false;
                   int o = y * stride + x * 4;
                   int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
@@ -576,7 +748,7 @@ jobs:
               }
 
               boolean light(float fx, float fy) {
-                  int x = (int) (fx + 0.5f), y = (int) (fy + 0.5f);
+                  int x = (int) (fx + 0.5f) - ox, y = (int) (fy + 0.5f) - oy;
                   if (x < 0 || y < 0 || x >= w || y >= h) return false;
                   int o = y * stride + x * 4;
                   int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
@@ -597,8 +769,11 @@ jobs:
 
               float ring(float x, float y, float rad, float need) {
                   int miss = 0, max = (int) (N * (1 - need));
-                  for (int i = 0; i < N; i++)
-                      if (!white(x + CO[i] * rad, y + SI[i] * rad) && ++miss > max) return 0;
+                  for (int i = 0; i < N; i++) {
+                      if (!white(x + CO[i] * rad, y + SI[i] * rad)) miss++;
+                      // a real ring never misses most of its first few samples
+                      if (miss > max || (i < 12 && miss > 4 + i / 4)) return 0;
+                  }
                   int in = 0, out = 0;
                   for (int i = 0; i < N; i++) {
                       if (white(x + CO[i] * R * 0.62f, y + SI[i] * R * 0.62f)) in++;
@@ -606,6 +781,20 @@ jobs:
                   }
                   if (in > N * 0.35f || out > N * 0.35f) return 0;
                   return 1 - miss / (float) N;
+              }
+
+              boolean locked;
+              float lastX, lastY, prevX, prevY, best, bx, by, brad;
+
+              void scan(float x0, float y0, float x1, float y1) {
+                  for (float y = y0; y <= y1; y += 2)
+                      for (float x = x0; x <= x1; x += 2)
+                          for (int k = -1; k <= 1; k++) {
+                              float q = R * 0.96f + k * 1.5f;
+                              if (!white(x, y - q) && !white(x, y + q)) continue; // cheap test first
+                              float f = ring(x, y, q, Math.max(0.72f, best));
+                              if (f > best) { best = f; bx = x; by = y; brad = q; }
+                          }
               }
 
               /** Distance at which the white line starting near s0 ends, or 0 if there is none. */
@@ -617,6 +806,23 @@ jobs:
                       else if (s - Math.max(last, s0) > 5) break;
                   }
                   return hit > (last - s0) * 0.7f ? last : 0;
+              }
+
+              int lum(float fx, float fy) {
+                  int x = (int) (fx + 0.5f) - ox, y = (int) (fy + 0.5f) - oy;
+                  if (x < 0 || y < 0 || x >= w || y >= h) return 0;
+                  int o = y * stride + x * 4;
+                  return ((d[o] & 255) + (d[o + 1] & 255) + (d[o + 2] & 255)) / 3;
+              }
+
+              /** A ball has a darker edge all round. Bare felt at the end of a line doesn't. */
+              boolean rim(float x, float y) {
+                  int in = 0, dark = 0;
+                  for (int k = 0; k < N; k++) in += lum(x + CO[k] * R * 0.6f, y + SI[k] * R * 0.6f);
+                  for (int k = 0; k < N; k++)
+                      for (float q = 0.9f; q < 1.2f; q += 0.08f)
+                          if (lum(x + CO[k] * R * q, y + SI[k] * R * q) < in / N - 30) { dark++; break; }
+                  return dark > N * 0.6f;
               }
 
               /** Corrects a line's angle using the middle of the white stroke along its length. */
@@ -652,14 +858,16 @@ jobs:
                   if (r - l < 10 * R || b - t < 8 * R) { res.status = "Borders are too small"; return res; }
 
                   // 1. the ghost ball ring
-                  float best = 0, gx = 0, gy = 0, rad = R * 0.96f;
-                  for (float y = t + R * 0.6f; y <= b - R * 0.6f; y += 2)
-                      for (float x = l + R * 0.6f; x <= r - R * 0.6f; x += 2)
-                          for (int k = -1; k <= 1; k++) {
-                              float f = ring(x, y, R * 0.96f + k * 1.5f, Math.max(0.72f, best));
-                              if (f > best) { best = f; gx = x; gy = y; rad = R * 0.96f + k * 1.5f; }
-                          }
-                  if (best == 0) { res.status = "Waiting for the aiming ring"; return res; }
+                  float x0 = l + R * 0.6f, y0 = t + R * 0.6f, x1 = r - R * 0.6f, y1 = b - R * 0.6f;
+                  best = 0;
+                  if (locked) { // look around where the ring was heading first
+                      float px = lastX + (lastX - prevX), py = lastY + (lastY - prevY), q = R * 1.5f;
+                      scan(Math.max(x0, px - q), Math.max(y0, py - q), Math.min(x1, px + q), Math.min(y1, py + q));
+                  }
+                  boolean near = best > 0;
+                  if (!near) scan(x0, y0, x1, y1);
+                  if (best == 0) { locked = false; res.status = "Waiting for the aiming ring"; return res; }
+                  float gx = bx, gy = by, rad = brad;
                   for (int pass = 0; pass < 6; pass++) {
                       double sx = 0, sy = 0, sr = 0;
                       int n = 0;
@@ -676,6 +884,9 @@ jobs:
                       if (n < 60) break;
                       gx += 2 * sx / n; gy += 2 * sy / n; rad += sr / n;
                   }
+                  prevX = near ? lastX : gx; prevY = near ? lastY : gy;
+                  lastX = gx; lastY = gy;
+                  locked = true;
 
                   // 2. the aim line, which ends in the middle of the cue ball
                   double aim = 0;
@@ -688,7 +899,7 @@ jobs:
                       int lit = 0;
                       for (int k = 0; k < N; k++)
                           if (light(gx + c * e + CO[k] * R * 0.6f, gy + s * e + SI[k] * R * 0.6f)) lit++;
-                      if (lit >= N * 0.8f) { far = e; aim = a; }
+                      if (lit >= N * 0.8f && rim(gx + c * e, gy + s * e)) { far = e; aim = a; }
                   }
                   if (far == 0) { res.status = "Ring found, cue ball line not clear"; return res; }
                   aim = fit(gx, gy, aim, R * 1.35f, far - 3);
@@ -706,15 +917,14 @@ jobs:
                   }
                   boolean cushion = gx < l + R + 5 || gx > r - R - 5 || gy < t + R + 5 || gy > b - R - 5;
                   res.gx = gx; res.gy = gy;
+                  res.aim = dir;
+                  res.aimEnd = far;
+                  res.cx = gx + (float) Math.cos(aim) * far;
+                  res.cy = gy + (float) Math.sin(aim) * far;
                   if (top < R * 1.6f) {
                       if (!cushion) { res.status = "Ring found, ball line not clear"; return res; }
                       res.ok = true;
                       res.status = "Tracking cushion shot";
-                      res.vx = (float) Math.cos(dir); res.vy = (float) Math.sin(dir);
-                      float[] in = new float[1];
-                      res.cue = path(gx, gy, res.vx, res.vy, R * 1.6f, in);
-                      res.cueIn = in[0] > 0;
-                      pang = 99;
                       return res;
                   }
                   double off = sum / cnt, v = dir + off;
@@ -728,27 +938,14 @@ jobs:
                   if (Math.abs(fc) > 0.06) wc = 0;
                   if (wo + wc > 0) v += (fo * wo + fc * wc) / (wo + wc);
 
-                  // calm small jitter, follow real movement at once
-                  if (Math.hypot(gx - pgx, gy - pgy) < 1.2 && Math.abs(wrap(v - pang)) < 0.007) {
-                      gx = pgx + (gx - pgx) * 0.4f;
-                      gy = pgy + (gy - pgy) * 0.4f;
-                      v = pang + wrap(v - pang) * 0.4;
-                  }
-                  pgx = gx; pgy = gy; pang = v;
-
                   res.ok = true;
                   res.status = "Tracking";
-                  res.gx = gx; res.gy = gy;
-                  res.vx = (float) Math.cos(v); res.vy = (float) Math.sin(v);
+                  res.hit = true;
+                  res.line = v;
+                  res.cueLine = v + side;
+                  res.objEnd = Math.max(2 * R, oe);
+                  res.cueEnd = ce;
                   res.cutDeg = (float) Math.toDegrees(Math.abs(wrap(v - dir)));
-                  float[] in = new float[1];
-                  res.obj = path(gx + res.vx * 2 * R, gy + res.vy * 2 * R, res.vx, res.vy, Math.max(R * 1.2f, ol + 7), in);
-                  res.objIn = in[0] > 0;
-                  if (res.cutDeg > 2) {
-                      in[0] = 0;
-                      res.cue = path(gx, gy, (float) Math.cos(v + side), (float) Math.sin(v + side), Math.max(R * 1.4f, ce + 7), in);
-                      res.cueIn = in[0] > 0;
-                  }
                   return res;
               }
 
@@ -760,7 +957,9 @@ jobs:
               float cueEnd(float gx, float gy, double v) {
                   float c = (float) Math.cos(v), s = (float) Math.sin(v), e = run(gx, gy, c, s, R * 1.3f);
                   if (e == 0) return 0;
-                  int wide = 0;
+                  int wide = 0, gaps = 0;
+                  for (float q = R * 1.3f; q < Math.min(e, R * 2.4f); q++) if (!white(gx + c * q, gy + s * q)) gaps++;
+                  if (gaps > R * 0.35f) return 0; // the real line leaves the ring without a break
                   for (float q = R * 1.35f; q < R * 2; q += 2)
                       for (int k = -7; k <= 7; k += 14)
                           if (white(gx + c * q - s * k, gy + s * q + c * k)) wide++;
@@ -772,54 +971,921 @@ jobs:
                   double c = v + (side > 0 ? -Math.PI / 2 : Math.PI / 2);
                   return s + Math.max(0, cueEnd(gx, gy, c) - R * 1.3f);
               }
+          }
+          EOF
+          cat > src/main/java/com/aim/Euro.java <<'EOF'
+          package com.aim;
 
-              /** Follows a ball to a pocket or off the cushions. The first `skip` pixels are not drawn. */
-              float[] path(float x, float y, float ux, float uy, float skip, float[] in) {
-                  float x0 = l + R, y0 = t + R, x1 = r - R, y1 = b - R, mid = (l + r) / 2, k = R * 1.28f, q = 0.70711f;
-                  float[][] pockets = { // mouth centre, outward direction, half width
-                      {l + k, t + k, -q, -q, 1.82f}, {r - k, t + k, q, -q, 1.82f}, {l + k, b - k, -q, q, 1.82f},
-                      {r - k, b - k, q, q, 1.82f}, {mid, t, 0, -1, 1.9f}, {mid, b, 0, 1, 1.9f}};
-                  x = Math.max(x0, Math.min(x1, x));
-                  y = Math.max(y0, Math.min(y1, y));
-                  ArrayList<Float> pts = new ArrayList<>();
-                  for (int i = 0; i <= bounces; i++) {
-                      float sx = ux > 1e-6f ? (x1 - x) / ux : ux < -1e-6f ? (x0 - x) / ux : 1e9f;
-                      float sy = uy > 1e-6f ? (y1 - y) / uy : uy < -1e-6f ? (y0 - y) / uy : 1e9f;
-                      float s = Math.max(0, Math.min(sx, sy));
-                      boolean drop = false;
-                      for (float[] p : pockets) {
-                          float out = ux * p[2] + uy * p[3];
-                          if (out < 0.2f) continue;
-                          float z = ((p[0] - x) * p[2] + (p[1] - y) * p[3]) / out;
-                          float lat = Math.abs((x + ux * z - p[0]) * p[3] - (y + uy * z - p[1]) * p[2]);
-                          if (z > -R && z < s + 4 * R && lat < R * (p[4] - 0.9f / out)) {
-                              s = Math.max(0, z) + R;
-                              drop = true;
-                              break;
-                          }
-                      }
-                      if (i > 0 || s > skip) {
-                          if (pts.isEmpty()) { pts.add(x + ux * skip); pts.add(y + uy * skip); }
-                          pts.add(x + ux * s);
-                          pts.add(y + uy * s);
-                      } else {
-                          pts.add(x + ux * s);
-                          pts.add(y + uy * s);
-                      }
-                      x += ux * s;
-                      y += uy * s;
-                      if (drop) { in[0] = 1; break; }
-                      if (sx <= sy) ux = -ux;
-                      if (sy <= sx) uy = -uy;
-                  }
-                  float[] o = new float[pts.size()];
-                  for (int i = 0; i < o.length; i++) o[i] = pts.get(i);
-                  return o;
+          /** One Euro filter: heavy smoothing when still, almost none when moving. */
+          public class Euro {
+              final double min, beta, dead;
+              double x, dx, out;
+              long last;
+              boolean on;
+
+              Euro(double min, double beta, double dead) { this.min = min; this.beta = beta; this.dead = dead; }
+
+              void reset() { on = false; }
+
+              static double alpha(double cut, double dt) { double r = 2 * Math.PI * cut * dt; return r / (r + 1); }
+
+              /** `snap`: a change this large is a real jump, so follow it at once. */
+              double add(double v, long nanos, double snap) {
+                  double dt = Math.max(0.002, Math.min(0.1, (nanos - last) / 1e9));
+                  last = nanos;
+                  if (!on || Math.abs(v - x) > snap) { on = true; dx = 0; x = out = v; return v; }
+                  dx += alpha(4, dt) * ((v - x) / dt - dx);
+                  x += alpha(min + beta * Math.abs(dx), dt) * (v - x);
+                  if (Math.abs(x - out) > dead) out = x; // ignore changes too small to see
+                  return out;
               }
           }
           EOF
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aim-apk
-          path: build/outputs/apk/debug/*.apk
+          cat > src/main/java/com/aim/Sim.java <<'EOF'
+          package com.aim;
+
+          /**
+           * Event-based pool simulation. Lengths are in ball radii, so it fits any screen.
+           * Between events every ball moves on an exact parabola, so nothing can be skipped over.
+           */
+          public class Sim {
+              // tunable constants
+              static final int VMAX = 0, CURVE = 1, SLIDE = 2, ROLL = 3, SIDE = 4, EBALL = 5, MUBALL = 6, ECUSH = 7,
+                      MUCUSH = 8, SPIN = 9, CORNER = 10, MIDDLE = 11, KEEP = 12, COUNT = 13;
+              static final String[] NAMES = {"Top speed", "Power curve", "Sliding friction", "Rolling friction", "Side spin fade",
+                      "Ball bounce", "Ball friction (throw)", "Cushion bounce", "Cushion grip", "Spin strength",
+                      "Corner pocket size", "Middle pocket size", "Roll kept off cushion"};
+              // starting values from measured real tables, in ball radii and seconds; pockets measured from the game's picture
+              static final double[] DEF = {245, 1.0, 68.6, 3.43, 10, 0.95, 0.06, 0.75, 0.14, 1.25, 2.14, 1.68, 0.5};
+              static final double[] LO = {80, 0.6, 20, 1, 1, 0.80, 0, 0.45, 0, 0.3, 1.8, 1.4, 0};
+              static final double[] HI = {600, 2.2, 200, 15, 60, 1.0, 0.2, 1.0, 0.5, 2.5, 2.4, 2.0, 1};
+
+              static final int MAX = 24;
+              double[] c = DEF.clone();
+              public int n;
+              public final double[] x = new double[MAX], y = new double[MAX];
+              final double[] vx = new double[MAX], vy = new double[MAX], wx = new double[MAX], wy = new double[MAX], s = new double[MAX];
+              final double[] ax = new double[MAX], ay = new double[MAX], end = new double[MAX];
+              public final int[] pocket = new int[MAX]; // -1 on the table
+              double w, h;
+              // cue ball path: points, and how many cushions had been hit by each
+              public final double[] path = new double[1200];
+              public final int[] rails = new int[600];
+              public int points, events, contact; // contact: point where the cue ball first touches a ball, or -1
+              int bounces;
+              boolean trace = true;
+
+              double[][] seg; // ax, ay, dx, dy, length, nx, ny (n points into the table)
+              double[][] post, hole;
+
+              void table(double w, double h) {
+                  if (this.w == w && this.h == h && seg != null) return;
+                  this.w = w;
+                  this.h = h;
+                  double k = 2.55, q = 1.18, d = 1.32, m = 2.02, j = 1.68, x = w / 2;
+                  double[][] one = { // top rail, left half: nose, corner jaw, middle jaw; then left rail
+                          {k, 0, x - m, 0}, {q, -d, k, 0}, {x - m, 0, x - j, -d}, {0, k, 0, h - k}, {-d, q, 0, k}, {0, h - k, -d, h - q}};
+                  double[][] all = new double[18][];
+                  int a = 0;
+                  for (int i = 0; i < 6; i++) {
+                      double[] o = one[i];
+                      all[a++] = o;
+                      all[a++] = new double[]{w - o[0], o[1], w - o[2], o[3]};
+                      if (i < 3) {
+                          all[a++] = new double[]{o[0], h - o[1], o[2], h - o[3]};
+                          all[a++] = new double[]{w - o[0], h - o[1], w - o[2], h - o[3]};
+                      }
+                  }
+                  seg = new double[a][];
+                  for (int i = 0; i < a; i++) {
+                      double[] o = all[i];
+                      double dx = o[2] - o[0], dy = o[3] - o[1], l = Math.hypot(dx, dy), nx = -dy / l, ny = dx / l;
+                      boolean jaw = i >= 4 && i < 12 || i >= 14;
+                      // noses face the middle of the table, jaws face their own pocket mouth
+                      double tx = w / 2, ty = h / 2;
+                      if (jaw) {
+                          double mx = (o[0] + o[2]) / 2, my = (o[1] + o[3]) / 2;
+                          if (Math.abs(mx - w / 2) < 4) { tx = w / 2; ty = my; }
+                          else { tx = mx < w / 2 ? 0 : w; ty = my < h / 2 ? 0 : h; }
+                      }
+                      if ((tx - o[0]) * nx + (ty - o[1]) * ny < 0) { nx = -nx; ny = -ny; }
+                      seg[i] = new double[]{o[0], o[1], dx / l, dy / l, l, nx, ny};
+                  }
+                  post = new double[][]{{k, 0}, {w - k, 0}, {k, h}, {w - k, h}, {0, k}, {0, h - k}, {w, k}, {w, h - k},
+                          {x - m, 0}, {x + m, 0}, {x - m, h}, {x + m, h}};
+                  hole = new double[][]{{-1, -1}, {w + 1, -1}, {-1, h + 1}, {w + 1, h + 1}, {x, -1.82}, {x, h + 1.82}};
+              }
+
+              /** Speed of the cue ball for a power of 0..1 and a cue Force of 0..10. */
+              double speed(double power, double force) {
+                  // how the game scales Force isn't published: assumes 3% per bar, and VMAX is then fitted to your cue
+                  return c[VMAX] * (0.7 + 0.03 * force) * Math.pow(Math.max(0, power), c[CURVE]);
+              }
+
+              /** Ball 0 is the cue ball. top: -1 draw to 1 follow. side: -1 left to 1 right. spin: cue Spin 0..10. */
+              void shoot(double angle, double v, double top, double side, double spin) {
+                  double k = c[SPIN] * (0.5 + 0.05 * spin), dx = Math.cos(angle), dy = Math.sin(angle);
+                  for (int i = 0; i < n; i++) { vx[i] = vy[i] = wx[i] = wy[i] = s[i] = 0; pocket[i] = -1; }
+                  vx[0] = dx * v;
+                  vy[0] = dy * v;
+                  wx[0] = dx * v * k * top;
+                  wy[0] = dy * v * k * top;
+                  s[0] = -v * k * side;
+                  run();
+              }
+
+              void run() {
+                  points = events = bounces = 0;
+                  contact = -1;
+                  for (int i = 0; i < n; i++) phase(i);
+                  mark(0);
+                  double[] hit = new double[1];
+                  while (events++ < 3000) {
+                      double t = 1e9;
+                      int type = 0, a = -1, b = -1;
+                      for (int i = 0; i < n; i++) if (end[i] < t) { t = end[i]; type = 1; a = i; }
+                      if (a < 0) break;
+                      for (int i = 0; i < n; i++) {
+                          if (pocket[i] >= 0) continue;
+                          boolean mi = end[i] < 1e8;
+                          for (int j = i + 1; j < n; j++) {
+                              if (pocket[j] >= 0 || (!mi && end[j] > 1e8)) continue;
+                              double q = circle(x[i] - x[j], y[i] - y[j], vx[i] - vx[j], vy[i] - vy[j], ax[i] - ax[j], ay[i] - ay[j], 2, t);
+                              if (q < t) { t = q; type = 2; a = i; b = j; }
+                          }
+                          if (!mi) continue;
+                          double v = Math.abs(vx[i]) + Math.abs(ax[i]) * t, u = Math.abs(vy[i]) + Math.abs(ay[i]) * t;
+                          // clear of every rail for the whole step
+                          if (x[i] - v * t > 1 && x[i] + v * t < w - 1 && y[i] - u * t > 1 && y[i] + u * t < h - 1) continue;
+                          for (int k = 0; k < seg.length; k++) {
+                              double q = wall(i, seg[k], t);
+                              if (q < t) { t = q; type = 3; a = i; b = k; }
+                          }
+                          for (int k = 0; k < post.length; k++) {
+                              double q = circle(x[i] - post[k][0], y[i] - post[k][1], vx[i], vy[i], ax[i], ay[i], 1, t);
+                              if (q < t) { t = q; type = 4; a = i; b = k; }
+                          }
+                          for (int k = 0; k < 6; k++) {
+                              double q = circle(x[i] - hole[k][0], y[i] - hole[k][1], vx[i], vy[i], ax[i], ay[i], c[k < 4 ? CORNER : MIDDLE], t);
+                              if (q < t) { t = q; type = 5; a = i; b = k; }
+                          }
+                      }
+                      advance(t);
+                      if (type == 1) settle(a);
+                      else if (type == 2) {
+                          balls(a, b);
+                          if (a == 0 && contact < 0) { mark(0); contact = points - 1; }
+                          phase(b);
+                      } else if (type == 3) {
+                          rail(a, -seg[b][5], -seg[b][6]);
+                          if (a == 0 && b < 4 | (b >= 12 & b < 14)) bounces++;
+                      } else if (type == 4) {
+                          double dx = post[b][0] - x[a], dy = post[b][1] - y[a], d = Math.hypot(dx, dy);
+                          rail(a, dx / d, dy / d);
+                      } else {
+                          pocket[a] = b;
+                          vx[a] = vy[a] = wx[a] = wy[a] = s[a] = 0;
+                      }
+                      if (a == 0) mark(0);
+                      phase(a);
+                  }
+              }
+
+              void mark(int i) {
+                  if (!trace || points >= 600) return;
+                  if (points > 0 && Math.hypot(path[2 * points - 2] - x[i], path[2 * points - 1] - y[i]) < 1e-4) { rails[points - 1] = bounces; return; }
+                  path[2 * points] = x[i];
+                  path[2 * points + 1] = y[i];
+                  rails[points++] = bounces;
+              }
+
+              /** Works out how ball i moves from now on, and until when. */
+              void phase(int i) {
+                  ax[i] = ay[i] = 0;
+                  end[i] = 1e9;
+                  if (pocket[i] >= 0) return;
+                  double ux = vx[i] - wx[i], uy = vy[i] - wy[i], u = Math.hypot(ux, uy), v = Math.hypot(vx[i], vy[i]);
+                  if (u > 1e-7) {
+                      ax[i] = -c[SLIDE] * ux / u;
+                      ay[i] = -c[SLIDE] * uy / u;
+                      end[i] = u / (3.5 * c[SLIDE]);
+                  } else if (v > 1e-7) {
+                      ax[i] = -c[ROLL] * vx[i] / v;
+                      ay[i] = -c[ROLL] * vy[i] / v;
+                      end[i] = v / c[ROLL];
+                  }
+              }
+
+              boolean sliding(int i) { return Math.abs(vx[i] - wx[i]) + Math.abs(vy[i] - wy[i]) > 1e-6; }
+
+              void settle(int i) {
+                  if (sliding(i) || Math.hypot(vx[i], vy[i]) > 1e-5) { wx[i] = vx[i]; wy[i] = vy[i]; }
+                  else vx[i] = vy[i] = wx[i] = wy[i] = 0;
+                  if (Math.hypot(vx[i], vy[i]) < 1e-5) vx[i] = vy[i] = wx[i] = wy[i] = 0;
+              }
+
+              void advance(double t) {
+                  if (trace && end[0] < 1e8 && pocket[0] < 0 && sliding(0)) { // curved: add points in between
+                      double x0 = x[0], y0 = y[0];
+                      int k = (int) Math.min(12, Math.hypot(vx[0], vy[0]) * t / 1.5);
+                      for (int q = 1; q < k; q++) {
+                          double p = t * q / k;
+                          x[0] = x0 + vx[0] * p + ax[0] * p * p / 2;
+                          y[0] = y0 + vy[0] * p + ay[0] * p * p / 2;
+                          mark(0);
+                      }
+                      x[0] = x0;
+                      y[0] = y0;
+                  }
+                  for (int i = 0; i < n; i++) {
+                      if (pocket[i] >= 0) continue;
+                      s[i] -= Math.signum(s[i]) * Math.min(Math.abs(s[i]), c[SIDE] * t);
+                      if (end[i] > 1e8) continue;
+                      boolean slide = sliding(i);
+                      x[i] += vx[i] * t + ax[i] * t * t / 2;
+                      y[i] += vy[i] * t + ay[i] * t * t / 2;
+                      vx[i] += ax[i] * t;
+                      vy[i] += ay[i] * t;
+                      if (slide) { wx[i] -= 2.5 * ax[i] * t; wy[i] -= 2.5 * ay[i] * t; }
+                      else { wx[i] = vx[i]; wy[i] = vy[i]; }
+                      end[i] -= t;
+                  }
+              }
+
+              void balls(int i, int j) {
+                  double nx = (x[j] - x[i]) / 2, ny = (y[j] - y[i]) / 2, d = Math.hypot(nx, ny);
+                  nx /= d;
+                  ny /= d;
+                  double tx = -ny, ty = nx, rx = vx[i] - vx[j], ry = vy[i] - vy[j];
+                  double in = Math.max(0, rx * nx + ry * ny), jn = (1 + (in < 0.05 ? 0 : c[EBALL])) * in / 2;
+                  double slip = rx * tx + ry * ty + s[i] + s[j];
+                  double jt = Math.signum(slip) * Math.min(c[MUBALL] * jn, Math.abs(slip) / 7);
+                  vx[i] -= jn * nx + jt * tx;
+                  vy[i] -= jn * ny + jt * ty;
+                  vx[j] += jn * nx + jt * tx;
+                  vy[j] += jn * ny + jt * ty;
+                  s[i] -= 2.5 * jt;
+                  s[j] -= 2.5 * jt;
+              }
+
+              /** n points from the ball into the cushion. */
+              void rail(int i, double nx, double ny) {
+                  double tx = -ny, ty = nx, in = Math.max(0, vx[i] * nx + vy[i] * ny), jn = (1 + c[ECUSH]) * in;
+                  double slip = vx[i] * tx + vy[i] * ty + s[i];
+                  double jt = Math.signum(slip) * Math.min(c[MUCUSH] * jn, Math.abs(slip) / 3.5);
+                  vx[i] -= jn * nx + jt * tx;
+                  vy[i] -= jn * ny + jt * ty;
+                  s[i] -= 2.5 * jt;
+                  double wn = (wx[i] * nx + wy[i] * ny) * (1 - c[KEEP]);
+                  wx[i] -= wn * nx;
+                  wy[i] -= wn * ny;
+              }
+
+              double wall(int i, double[] g, double lim) {
+                  double px = x[i] - g[0], py = y[i] - g[1];
+                  double h0 = px * g[5] + py * g[6] - 1, h1 = vx[i] * g[5] + vy[i] * g[6], h2 = (ax[i] * g[5] + ay[i] * g[6]) / 2, t;
+                  if (h0 < -1) return 1e9; // behind this face
+                  if (h0 <= 1e-9) {
+                      if (h1 > -1e-3) return 1e9;
+                      t = 0;
+                  } else {
+                      double disc = h1 * h1 - 4 * h2 * h0;
+                      if (disc < 0) return 1e9;
+                      double q = -0.5 * (h1 + (h1 < 0 ? -1 : 1) * Math.sqrt(disc)), t1 = q == 0 ? 1e9 : h0 / q, t2 = h2 == 0 ? 1e9 : q / h2;
+                      if (t1 > t2) { double z = t1; t1 = t2; t2 = z; }
+                      t = t1 > 0 ? t1 : t2;
+                      if (!(t > 0) || t >= lim || h1 + 2 * h2 * t >= 0) return 1e9;
+                  }
+                  double along = (px + vx[i] * t + ax[i] * t * t / 2) * g[2] + (py + vy[i] * t + ay[i] * t * t / 2) * g[3];
+                  return along >= 0 && along <= g[4] ? t : 1e9;
+              }
+
+              final double[] crit = new double[4];
+
+              /** First time the gap |d + vt + at²/2| closes to r, before lim. Exact quartic, split at its turning points. */
+              double circle(double dx, double dy, double vx, double vy, double ax, double ay, double r, double lim) {
+                  double d2 = dx * dx + dy * dy, c0 = d2 - r * r, c1 = 2 * (dx * vx + dy * vy);
+                  if (c0 <= 1e-9) return c1 < -2e-3 ? 0 : 1e9;
+                  double sp = Math.abs(vx) + Math.abs(vy) + (Math.abs(ax) + Math.abs(ay)) * lim, reach = r + sp * lim;
+                  if (d2 > reach * reach) return 1e9;
+                  double c4 = (ax * ax + ay * ay) / 4, c3 = vx * ax + vy * ay, c2 = vx * vx + vy * vy + dx * ax + dy * ay;
+                  int k = cubic(4 * c4, 3 * c3, 2 * c2, c1);
+                  double t0 = 0;
+                  for (int i = 0; i <= k; i++) {
+                      double t1 = i == k ? lim : Math.min(lim, crit[i]);
+                      if (t1 <= t0) continue;
+                      if ((((c4 * t1 + c3) * t1 + c2) * t1 + c1) * t1 + c0 <= 0) {
+                          double a = t0, b = t1;
+                          for (int q = 0; q < 60 && b - a > 1e-13 * (1 + b); q++) {
+                              double m = (a + b) / 2;
+                              if (q % 3 != 2) { // Newton, kept inside the bracket
+                                  double g = (((c4 * m + c3) * m + c2) * m + c1) * m + c0, e = ((4 * c4 * m + 3 * c3) * m + 2 * c2) * m + c1;
+                                  if (g > 0) a = m; else b = m;
+                                  double z = m - g / e;
+                                  if (z > a && z < b) m = z; else continue;
+                              }
+                              if ((((c4 * m + c3) * m + c2) * m + c1) * m + c0 > 0) a = m; else b = m;
+                          }
+                          return a;
+                      }
+                      t0 = t1;
+                      if (t1 >= lim) break;
+                  }
+                  return 1e9;
+              }
+
+              /** Real roots of a cubic, sorted, into crit. */
+              int cubic(double a, double b, double c, double d) {
+                  if (Math.abs(a) < 1e-12) {
+                      if (Math.abs(b) < 1e-12) {
+                          if (Math.abs(c) < 1e-12) return 0;
+                          crit[0] = -d / c;
+                          return 1;
+                      }
+                      double q = c * c - 4 * b * d;
+                      if (q < 0) return 0;
+                      q = Math.sqrt(q);
+                      crit[0] = Math.min((-c - q) / (2 * b), (-c + q) / (2 * b));
+                      crit[1] = Math.max((-c - q) / (2 * b), (-c + q) / (2 * b));
+                      return 2;
+                  }
+                  b /= a; c /= a; d /= a;
+                  double p = c - b * b / 3, q = 2 * b * b * b / 27 - b * c / 3 + d, o = -b / 3, disc = q * q / 4 + p * p * p / 27;
+                  if (disc > 0) {
+                      double r = Math.sqrt(disc);
+                      crit[0] = Math.cbrt(-q / 2 + r) + Math.cbrt(-q / 2 - r) + o;
+                      return 1;
+                  }
+                  double m = 2 * Math.sqrt(-p / 3), th = m == 0 ? 0 : Math.acos(Math.max(-1, Math.min(1, 3 * q / (p * m)))) / 3;
+                  crit[2] = m * Math.cos(th) + o;
+                  crit[0] = m * Math.cos(th + 2 * Math.PI / 3) + o;
+                  crit[1] = m * Math.cos(th - 2 * Math.PI / 3) + o;
+                  if (crit[0] > crit[1]) { double z = crit[0]; crit[0] = crit[1]; crit[1] = z; }
+                  return 3;
+              }
+          }
+          EOF
+          cat > src/main/java/com/aim/Balls.java <<'EOF'
+          package com.aim;
+
+          /**
+           * Finds every ball by comparing with the felt around it, so the table color doesn't matter.
+           * Balls only move between shots, so positions are averaged over several looks.
+           */
+          public class Balls {
+              public static final int MAX = Sim.MAX;
+              public int n;
+              public final float[] x = new float[MAX], y = new float[MAX];
+              public final int[] seen = new int[MAX], gone = new int[MAX], color = new int[MAX];
+              public int version; // goes up when the picture of the table changes
+
+              static final int CELL = 46; // sample cells per side are CELL pixels
+              int gw, gh, mw, mh;
+              int[][] felt = new int[3][];
+              byte[] mask = new byte[0]; // 0 felt, 1 ball, 2 can't tell (covered by our own drawing)
+              int[] sum = new int[0];
+              final int[] hist = new int[256];
+              int fn;
+              final float[] fx = new float[64], fy = new float[64], fs = new float[64];
+
+              public void clear() { n = 0; version++; }
+
+              public int ready() { int k = 0; for (int i = 0; i < n; i++) if (seen[i] >= 2) k++; return k; }
+
+              public void look(byte[] d, int stride, int ox, int oy, float l, float t, float r, float b, float R) {
+                  int x0 = Math.round(l) - ox, y0 = Math.round(t) - oy, tw = Math.round(r - l), th = Math.round(b - t);
+                  if (tw < 100 || th < 100) return;
+                  gw = Math.max(2, tw / CELL);
+                  gh = Math.max(2, th / CELL);
+                  if (felt[0] == null || felt[0].length != gw * gh) felt = new int[3][gw * gh];
+                  // felt color per cell = the most common brightness of each channel over a 3x3 neighbourhood
+                  for (int gy = 0; gy < gh; gy++)
+                      for (int gx = 0; gx < gw; gx++) {
+                          int ax = Math.max(0, (gx - 1) * tw / gw), bx = Math.min(tw, (gx + 2) * tw / gw);
+                          int ay = Math.max(0, (gy - 1) * th / gh), by = Math.min(th, (gy + 2) * th / gh);
+                          for (int c = 0; c < 3; c++) {
+                              java.util.Arrays.fill(hist, 0);
+                              int total = 0;
+                              for (int y = ay + 3; y < by; y += 7)
+                                  for (int x = ax + 3; x < bx; x += 7) { hist[d[(y0 + y) * stride + (x0 + x) * 4 + c] & 255]++; total++; }
+                              int k = 0, s = 0;
+                              while (k < 255 && (s += hist[k]) < total / 2) k++;
+                              felt[c][gy * gw + gx] = k;
+                          }
+                      }
+                  mw = tw / 2;
+                  mh = th / 2;
+                  if (mask.length < mw * mh) { mask = new byte[mw * mh]; sum = new int[(mw + 1) * (mh + 1)]; }
+                  for (int y = 0; y < mh; y++) {
+                      float v = Math.max(0, Math.min(gh - 1.001f, (y * 2f) / th * gh - 0.5f));
+                      int vy = (int) v, row = 0;
+                      v -= vy;
+                      for (int x = 0; x < mw; x++) {
+                          float u = Math.max(0, Math.min(gw - 1.001f, (x * 2f) / tw * gw - 0.5f));
+                          int ux = (int) u, i = vy * gw + ux;
+                          u -= ux;
+                          int o = (y0 + y * 2) * stride + (x0 + x * 2) * 4;
+                          int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
+                          float a = (1 - u) * (1 - v), e = u * (1 - v), f = (1 - u) * v, g = u * v;
+                          float fr = felt[0][i] * a + felt[0][i + 1] * e + felt[0][i + gw] * f + felt[0][i + gw + 1] * g;
+                          float fg = felt[1][i] * a + felt[1][i + 1] * e + felt[1][i + gw] * f + felt[1][i + gw + 1] * g;
+                          float fb = felt[2][i] * a + felt[2][i + 1] * e + felt[2][i + gw] * f + felt[2][i + gw + 1] * g;
+                          // a shadow is felt made darker: remove brightness, then compare what's left
+                          float k = (p * fr + q * fg + s * fb) / (fr * fr + fg * fg + fb * fb + 1);
+                          float off = Math.abs(p - k * fr) + Math.abs(q - k * fg) + Math.abs(s - k * fb);
+                          byte m = (byte) (k < 0.2f || k > 1.3f || off > 34 + 12 * k ? 1 : 0);
+                          if (ours(p, q, s)) m = 2;
+                          mask[y * mw + x] = m;
+                          if (m == 1) row++;
+                          sum[(y + 1) * (mw + 1) + x + 1] = sum[y * (mw + 1) + x + 1] + row;
+                      }
+                  }
+                  find(l, t, R);
+                  merge(d, stride, ox, oy, l, t, R);
+              }
+
+              /** Colors only this app draws. */
+              static boolean ours(int r, int g, int b) {
+                  return r > 185 && g < 135 && b > 150 && r - g > 90 || g > 165 && r < 115 && b > 90 && b < 170 && g - r > 95;
+              }
+
+              void find(float l, float t, float R) {
+                  fn = 0;
+                  float q = R / 2;
+                  int half = (int) (q * 0.62f), z = mw + 1;
+                  float area = 4f * half * half;
+                  for (int y = half; y < mh - half; y += 2)
+                      for (int x = half; x < mw - half; x += 2) {
+                          int a = (y - half) * z, b = (y + half) * z;
+                          if (sum[b + x + half] - sum[b + x - half] - sum[a + x + half] + sum[a + x - half] < area * 0.72f) continue;
+                          float s = disc(x, y, q);
+                          if (s < 0.80f) continue;
+                          put(x, y, s, q);
+                      }
+                  for (int i = 0; i < fn; i++) {
+                      // climb to the best spot, then finish with the edge
+                      float step = 1;
+                      while (step > 0.2f) {
+                          float bx = fx[i], by = fy[i], bs = fs[i];
+                          for (int k = 0; k < 8; k++) {
+                              float cx = fx[i] + step * Detector.CO[k * 6], cy = fy[i] + step * Detector.SI[k * 6], s = disc(cx, cy, q);
+                              if (s > bs + 1e-4f) { bs = s; bx = cx; by = cy; }
+                          }
+                          if (bs > fs[i]) { fs[i] = bs; fx[i] = bx; fy[i] = by; } else step /= 2;
+                      }
+                  }
+                  // drop duplicates that climbed to the same ball
+                  for (int i = 0; i < fn; i++)
+                      for (int j = i + 1; j < fn; j++)
+                          if (Math.hypot(fx[i] - fx[j], fy[i] - fy[j]) < q * 1.6f) {
+                              int k = fs[i] >= fs[j] ? j : i;
+                              fn--;
+                              fx[k] = fx[fn]; fy[k] = fy[fn]; fs[k] = fs[fn];
+                              i = -1;
+                              break;
+                          }
+                  for (int i = 0; i < fn; i++) {
+                      edge(i, q);
+                      fx[i] = l + fx[i] * 2 + 0.5f;
+                      fy[i] = t + fy[i] * 2 + 0.5f;
+                  }
+              }
+
+              void put(float x, float y, float s, float q) {
+                  for (int i = 0; i < fn; i++)
+                      if (Math.hypot(fx[i] - x, fy[i] - y) < q * 1.2f) {
+                          if (s > fs[i]) { fx[i] = x; fy[i] = y; fs[i] = s; }
+                          return;
+                      }
+                  if (fn < 64) { fx[fn] = x; fy[fn] = y; fs[fn++] = s; }
+              }
+
+              int at(float x, float y) {
+                  int a = (int) (x + 0.5f), b = (int) (y + 0.5f);
+                  return a < 0 || b < 0 || a >= mw || b >= mh ? 0 : mask[b * mw + a];
+              }
+
+              /** How ball-like: filled inside, felt just outside. */
+              float disc(float x, float y, float q) {
+                  int in = 0, n = 0, out = 0, m = 0;
+                  for (int k = 0; k < 48; k += 2)
+                      for (int r = 1; r <= 4; r++) {
+                          int v = at(x + Detector.CO[k] * q * r * 0.22f, y + Detector.SI[k] * q * r * 0.22f);
+                          if (v == 2) continue;
+                          n++;
+                          in += v;
+                      }
+                  if (n < 30) return 0;
+                  for (int k = 0; k < 48; k += 2) {
+                      int v = at(x + Detector.CO[k] * q * 1.18f, y + Detector.SI[k] * q * 1.18f);
+                      if (v == 2) continue;
+                      m++;
+                      out += v;
+                  }
+                  return in / (float) n - (m == 0 ? 0 : 0.18f * out / m);
+              }
+
+              void edge(int i, float q) {
+                  for (int pass = 0; pass < 3; pass++) {
+                      double sx = 0, sy = 0, xx = 0, xy = 0, yy = 0, sr = 0, sc = 0, ss = 0;
+                      int n = 0;
+                      for (int k = 0; k < 48; k++) {
+                          float c = Detector.CO[k], s = Detector.SI[k], e = 99;
+                          for (float r = q * 0.7f; r < q * 1.35f; r += 0.25f) {
+                              int v = at(fx[i] + c * r, fy[i] + s * r);
+                              if (v == 2) break;
+                              if (v == 0) { e = r; break; }
+                          }
+                          if (e == 99) continue; // touching another ball, or under a line
+                          e -= q;
+                          sx += e * c; sy += e * s; sr += e; sc += c; ss += s;
+                          xx += c * c; xy += c * s; yy += s * s;
+                          n++;
+                      }
+                      if (n < 16) return;
+                      // remove the average so a slightly wrong ball size doesn't pull sideways
+                      double m = sr / n;
+                      sx -= m * sc; sy -= m * ss; xx -= sc * sc / n; yy -= ss * ss / n; xy -= sc * ss / n;
+                      double det = xx * yy - xy * xy;
+                      if (det < 4) return;
+                      double dx = (sx * yy - sy * xy) / det, dy = (sy * xx - sx * xy) / det;
+                      if (Math.hypot(dx, dy) > q * 0.3) return;
+                      fx[i] += dx;
+                      fy[i] += dy;
+                  }
+              }
+
+              void merge(byte[] d, int stride, int ox, int oy, float l, float t, float R) {
+                  boolean[] used = new boolean[64];
+                  for (int i = 0; i < n; i++) {
+                      int best = -1;
+                      double bd = R * 0.5;
+                      for (int k = 0; k < fn; k++) {
+                          double q = Math.hypot(fx[k] - x[i], fy[k] - y[i]);
+                          if (!used[k] && q < bd) { bd = q; best = k; }
+                      }
+                      if (best >= 0) {
+                          used[best] = true;
+                          gone[i] = 0;
+                          if (bd > 1.6) { x[i] = fx[best]; y[i] = fy[best]; seen[i] = 1; version++; continue; } // it moved
+                          float k = 1f / Math.min(12, ++seen[i]), mx = (fx[best] - x[i]) * k, my = (fy[best] - y[i]) * k;
+                          if (seen[i] <= 12 || Math.hypot(mx, my) > 0.05) { x[i] += mx; y[i] += my; if (seen[i] == 2 || Math.hypot(mx, my) > 0.15) version++; }
+                      } else {
+                          // felt visible where the ball was: it has left. Otherwise something is just covering it.
+                          int f = 0, u = 0;
+                          float mx = (x[i] - l) / 2, my = (y[i] - t) / 2;
+                          for (int k = 0; k < 48; k++) {
+                              int v = at(mx + Detector.CO[k] * R * 0.25f, my + Detector.SI[k] * R * 0.25f);
+                              if (v == 0) f++;
+                              if (v == 2) u++;
+                          }
+                          gone[i] += f > 24 ? 6 : u > 12 ? 0 : 1;
+                      }
+                  }
+                  for (int i = 0; i < n; i++)
+                      if (gone[i] >= 12) {
+                          n--;
+                          x[i] = x[n]; y[i] = y[n]; seen[i] = seen[n]; gone[i] = gone[n]; color[i] = color[n];
+                          version++;
+                          i--;
+                      }
+                  for (int k = 0; k < fn && n < MAX; k++)
+                      if (!used[k]) { x[n] = fx[k]; y[n] = fy[k]; seen[n] = 1; gone[n] = 0; n++; }
+                  for (int i = 0; i < n; i++) if (seen[i] < 12) color[i] = shade(d, stride, x[i] - ox, y[i] - oy, R);
+              }
+
+              /** Average of the colorful part of a ball, used to recognize it after a shot. */
+              static int shade(byte[] d, int stride, float x, float y, float R) {
+                  double a = 0, b = 0, c = 0, w = 1e-6;
+                  for (int k = 0; k < 48; k++)
+                      for (int r = 1; r <= 4; r++) {
+                          int o = Math.round(y + Detector.SI[k] * R * r * 0.2f) * stride + Math.round(x + Detector.CO[k] * R * r * 0.2f) * 4;
+                          if (o < 0 || o + 2 >= d.length) continue;
+                          int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
+                          double sat = Math.max(p, Math.max(q, s)) - Math.min(p, Math.min(q, s)) + 4;
+                          a += p * sat; b += q * sat; c += s * sat; w += sat;
+                      }
+                  return (int) (a / w) << 16 | (int) (b / w) << 8 | (int) (c / w);
+              }
+          }
+          EOF
+          cat > src/main/java/com/aim/Shots.java <<'EOF'
+          package com.aim;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+
+          /** Remembers real shots, measures how far off the predictions were, and fits the constants to them. */
+          public class Shots {
+              public static class Shot {
+                  double w, h, angle, power, force, top, side, spin;
+                  double[] x, y;      // before, in ball radii; 0 is the cue ball
+                  double[] fx, fy;    // after; NaN = pocketed
+                  double trust;       // 1 = predictable, near 0 = a hair's difference changes everything
+              }
+
+              final List<Shot> list = new ArrayList<>();
+              static final int NEED = 8, KEEP = 60;
+
+              synchronized void add(Shot s) { list.add(s); if (list.size() > KEEP) for (int i = 0; i < 4; i++) list.remove(0); } // by fours: keeps the held-back ones held back
+              synchronized Shot[] all() { return list.toArray(new Shot[0]); }
+
+              static void play(Sim sim, Shot s, double[] c) {
+                  sim.c = c;
+                  sim.trace = false;
+                  sim.table(s.w, s.h);
+                  sim.n = s.x.length;
+                  System.arraycopy(s.x, 0, sim.x, 0, sim.n);
+                  System.arraycopy(s.y, 0, sim.y, 0, sim.n);
+                  sim.shoot(s.angle, sim.speed(s.power, s.force), s.top, s.side, s.spin);
+              }
+
+              /** Average miss per ball that moved, in ball radii. One wild shot can't dominate. out: {misses, moved, pockets right, pockets} */
+              static double error(Sim sim, Shot s, double[] c, List<Double> each, int[] out) {
+                  play(sim, s, c);
+                  double sum = 0;
+                  int k = 0;
+                  for (int i = 0; i < sim.n; i++) {
+                      boolean in = sim.pocket[i] >= 0, real = Double.isNaN(s.fx[i]);
+                      if (in || real) {
+                          if (out != null) { out[1]++; if (in == real) out[0]++; }
+                          if (in != real) sum += 8;
+                          k++;
+                          continue;
+                      }
+                      double d = Math.hypot(sim.x[i] - s.fx[i], sim.y[i] - s.fy[i]);
+                      if (Math.hypot(s.x[i] - s.fx[i], s.y[i] - s.fy[i]) < 0.2 && d < 0.2) continue; // never moved
+                      if (each != null) each.add(d);
+                      sum += Math.min(d, 12);
+                      k++;
+                  }
+                  return k == 0 ? 0 : sum / k;
+              }
+
+              /** Replays the shot with tiny changes: if the result scatters, the shot says little about the constants. */
+              static double trust(Sim sim, Shot s) {
+                  double[] x = null, y = null;
+                  double spread = 0, a = s.angle, p = s.power;
+                  for (int k = 0; k < 5; k++) {
+                      s.angle = a + (k == 1 ? 0.0006 : k == 2 ? -0.0006 : 0);
+                      s.power = p * (k == 3 ? 1.01 : k == 4 ? 0.99 : 1);
+                      play(sim, s, Sim.DEF);
+                      if (k == 0) { x = java.util.Arrays.copyOf(sim.x, sim.n); y = java.util.Arrays.copyOf(sim.y, sim.n); continue; }
+                      for (int i = 0; i < sim.n; i++) spread += Math.min(20, Math.hypot(sim.x[i] - x[i], sim.y[i] - y[i])) / 4;
+                  }
+                  s.angle = a;
+                  s.power = p;
+                  return 1 / (1 + spread / 3);
+              }
+
+              /** part: 0 all shots, 1 the ones used for fitting, 2 the ones held back to check the fit. */
+              static double total(Sim sim, Shot[] all, double[] c, int part) {
+                  double sum = 0, w = 0;
+                  for (int i = 0; i < all.length; i++) {
+                      if (part != 0 && (i % 4 == 3) != (part == 2)) continue;
+                      double e = error(sim, all[i], c, null, null);
+                      if (all[i].trust == 0) all[i].trust = trust(sim, all[i]);
+                      sum += all[i].trust * e / (e + 2);
+                      w += all[i].trust; // close matches count most: a few shots are chaotic and can't be predicted by anyone
+                  }
+                  double pull = 0; // stay near sensible values when the shots don't say otherwise
+                  for (int i = 0; i < c.length; i++) pull += Math.pow((c[i] - Sim.DEF[i]) / (Sim.HI[i] - Sim.LO[i]), 2);
+                  return w == 0 ? 0 : sum / w + (part == 1 ? 0.004 * pull : 0);
+              }
+
+              /** Pattern search from the current constants. Returns new ones only if held-back shots also improve. */
+              static double[] fit(Shot[] all, double[] now) {
+                  if (all.length < NEED) return null;
+                  Sim sim = new Sim();
+                  java.util.Random rnd = new java.util.Random(all.length);
+                  // wide search first, then polish the most promising starts
+                  int starts = 5;
+                  double[][] pool = new double[starts + 2][];
+                  double[] err = new double[starts];
+                  java.util.Arrays.fill(err, 1e9);
+                  for (int k = 0; k < 2500; k++) {
+                      double[] q = Sim.DEF.clone();
+                      for (int i = 0; i < Sim.COUNT; i++) {
+                          double u = rnd.nextDouble() * 1.6 - 0.8;
+                          q[i] = clamp(i, i < 5 ? q[i] * Math.exp(u * (i == Sim.CURVE ? 0.6 : 1)) : q[i] + u * (Sim.HI[i] - Sim.LO[i]) * 0.5);
+                      }
+                      double e = total(sim, all, q, 1);
+                      int w = 0;
+                      for (int i = 1; i < starts; i++) if (err[i] > err[w]) w = i;
+                      if (e < err[w]) { err[w] = e; pool[w] = q; }
+                  }
+                  pool[starts] = now;
+                  pool[starts + 1] = Sim.DEF;
+                  double[] best = null;
+                  double top = 1e9;
+                  for (double[] from : pool) {
+                      double[] c = from.clone();
+                      double e = total(sim, all, c, 1), size = 0.15;
+                      for (int k = 0, idle = 0; k < 1500 && size > 0.0005; k++) {
+                          double[] q = c.clone();
+                          int m = 1 + rnd.nextInt(3); // nudge a few constants together: several trade off against each other
+                          for (int z = 0; z < m; z++) {
+                              int i = rnd.nextInt(Sim.COUNT);
+                              q[i] = clamp(i, q[i] + rnd.nextGaussian() * size * (Sim.HI[i] - Sim.LO[i]));
+                          }
+                          double g = total(sim, all, q, 1);
+                          if (g < e) { e = g; c = q; idle = 0; size *= 1.15; }
+                          else if (++idle > 25) { idle = 0; size *= 0.75; }
+                      }
+                      if (e < top) { top = e; best = c; }
+                  }
+                  return total(sim, all, best, 2) < total(sim, all, now, 2) * 0.98 ? best : null;
+              }
+
+              static double clamp(int i, double v) { return Math.max(Sim.LO[i], Math.min(Sim.HI[i], v)); }
+
+              static String report(Shot[] all, double[] c) {
+                  if (all.length == 0) return "Accuracy: no shots recorded yet";
+                  String kind = "";
+                  if (all.length >= NEED) { // judge only on shots that were not used for tuning
+                      List<Shot> held = new ArrayList<>();
+                      for (int i = 3; i < all.length; i += 4) held.add(all[i]);
+                      kind = " kept out of the tuning";
+                      all = held.toArray(new Shot[0]);
+                  }
+                  Sim sim = new Sim();
+                  List<Double> d = new ArrayList<>();
+                  int[] p = new int[2];
+                  for (Shot s : all) error(sim, s, c, d, p);
+                  java.util.Collections.sort(d);
+                  String s = "Accuracy over " + all.length + (all.length == 1 ? " shot" : " shots") + kind + ": ";
+                  if (d.size() > 0) s += String.format(Locale.US, "typical miss %.1f ball widths", d.get(d.size() / 2) / 2);
+                  if (p[1] > 0) s += (d.size() > 0 ? ", " : "") + "pockets right " + p[0] + " of " + p[1];
+                  return s;
+              }
+
+              static String join(double[] a) {
+                  StringBuilder b = new StringBuilder();
+                  for (double v : a) b.append(b.length() > 0 ? "," : "").append(Double.isNaN(v) ? "x" : String.format(Locale.US, "%.4f", v));
+                  return b.toString();
+              }
+
+              static double[] split(String s) {
+                  String[] p = s.split(",");
+                  double[] a = new double[p.length];
+                  for (int i = 0; i < a.length; i++) a[i] = p[i].equals("x") ? Double.NaN : Double.parseDouble(p[i]);
+                  return a;
+              }
+
+              synchronized String save() {
+                  StringBuilder b = new StringBuilder();
+                  for (Shot s : list)
+                      b.append(join(new double[]{s.w, s.h, s.angle, s.power, s.force, s.top, s.side, s.spin})).append(';').append(join(s.x)).append(';')
+                              .append(join(s.y)).append(';').append(join(s.fx)).append(';').append(join(s.fy)).append('\n');
+                  return b.toString();
+              }
+
+              synchronized void load(String text) {
+                  list.clear();
+                  for (String line : text.split("\n")) {
+                      String[] p = line.split(";");
+                      if (p.length != 5) continue;
+                      double[] a = split(p[0]);
+                      Shot s = new Shot();
+                      s.w = a[0]; s.h = a[1]; s.angle = a[2]; s.power = a[3]; s.force = a[4]; s.top = a[5]; s.side = a[6]; s.spin = a[7];
+                      s.x = split(p[1]); s.y = split(p[2]); s.fx = split(p[3]); s.fy = split(p[4]);
+                      list.add(s);
+                  }
+              }
+          }
+          EOF
+          cat > src/main/java/com/aim/Engine.java <<'EOF'
+          package com.aim;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Turns each frame into what to draw. Everything here runs off the UI thread. */
+          public class Engine {
+              public static class View {
+                  public float[] cue = new float[0]; // points; NaN breaks the line
+                  public boolean scratch, stops;     // how the drawn cue path ends
+                  public float endX, endY;
+                  public float[] pots = new float[0]; // centres of balls predicted to go in
+                  public float[] rings = new float[0], end = new float[0]; // outlines, broken where they'd cover the game's lines
+                  public float R;
+              }
+
+              /** What the ball finder saw. Never changed once handed over. */
+              public static class Table {
+                  int n, version;
+                  float[] x, y;
+                  int[] color;
+                  long at;
+              }
+
+              public final Detector det = new Detector();
+              public final Sim sim = new Sim();
+              public final Shots shots = new Shots();
+              public volatile Table table = new Table();
+              public volatile double[] constants = Sim.DEF.clone();
+              public double planned = 0.5, force = 9, spin = 8;
+              public int maxRails = 4;
+              public boolean live;
+              public String status = "";
+              public int runs; // how many simulations were needed, for testing
+              public double usedPower;
+
+              // angles in radians, positions in pixels
+              final Euro gx = new Euro(3, 0.3, 0.25), gy = new Euro(3, 0.3, 0.25), cx = new Euro(2, 0.2, 0.3), cy = new Euro(2, 0.2, 0.3);
+              final Euro line = new Euro(3, 25, 0.0004), aim = new Euro(3, 25, 0.0003), pull = new Euro(6, 20, 0.004);
+              double lastLine, lastAim;
+              View view = new View();
+              double[] key = new double[0];
+              final float[] wx = new float[Sim.MAX * 2], wy = new float[Sim.MAX * 2];
+              final int[] score = new int[Sim.MAX * 2];
+              int watched;
+              final int[] order = new int[Sim.MAX]; // simulated ball -> table ball
+
+              // shot recording
+              Shots.Shot armed, waiting;
+              Table before;
+              int[] beforeOrder;
+              long lastRing, armedAt, firedAt;
+              public volatile int recorded;
+
+              static double near(double a, double ref) { return ref + Detector.wrap(a - ref); }
+
+              /** Returns the picture to draw; the same object again if nothing changed. power: -1 when it can't be read. */
+              public View frame(byte[] d, int stride, int w, int h, double power, double sideIn, double topIn, long now) {
+                  Detector.Result r = det.detect(d, stride, w, h);
+                  status = r.status;
+                  live = r.ok;
+                  record(r.ok, now);
+                  if (!r.ok) return view;
+                  lastRing = now;
+                  float R = det.R;
+                  double g = gx.add(r.gx, now, R * 2), k = gy.add(r.gy, now, R * 2);
+                  double qx = cx.add(r.cx, now, R * 0.5), qy = cy.add(r.cy, now, R * 0.5);
+                  lastAim = aim.add(near(r.aim, lastAim), now, 0.15);
+                  if (r.hit) lastLine = line.add(near(r.line, lastLine), now, 0.2);
+                  boolean pulling = power > 0.02;
+                  double p = pulling ? pull.add(power, now, 0.3) : planned;
+                  usedPower = p;
+                  Table t = table;
+
+                  double[] in = {g, k, qx, qy, lastAim, r.hit ? lastLine : 9, p, sideIn, topIn, t.version, force, spin, maxRails, det.l, det.t, det.r, det.b, R,
+                          Math.round(r.objEnd / 4), Math.round(r.cueEnd / 4), constants.hashCode()};
+                  boolean same = in.length == key.length;
+                  for (int i = 0; same && i < in.length; i++) same = in[i] == key[i];
+                  if (!same) {
+                      key = in;
+                      setup(t, g, k, qx, qy, r.hit, R);
+                      sim.c = constants;
+                      sim.trace = true;
+                      sim.table((det.r - det.l) / R, (det.b - det.t) / R);
+                      armed(t, p, sideIn, topIn, pulling, now); // reads positions before they move
+                      sim.shoot(lastAim, sim.speed(p, force), topIn, sideIn, spin);
+                      runs++;
+                  } else if (pulling) armedAt = now;
+                  boolean flip = settlePots(R);
+                  if (same && !flip) return view;
+                  View v = new View();
+                  v.R = R;
+                  trace(v, r, g, k, qx, qy, R);
+                  int c = 0;
+                  for (int i = 0; i < watched; i++) if (score[i] > 50) c++;
+                  v.pots = new float[c * 2];
+                  c = 0;
+                  for (int i = 0; i < watched; i++) if (score[i] > 50) { v.pots[c++] = wx[i]; v.pots[c++] = wy[i]; }
+                  ArrayList<Float> o = new ArrayList<>();
+                  for (int i = 0; i < c; i += 2) circle(o, v.pots[i], v.pots[i + 1], R * 1.42);
+                  v.rings = flat(o);
+                  o.clear();
+                  if (v.scratch || v.stops) circle(o, v.endX, v.endY, R);
+                  v.end = flat(o);
+                  return view = v;
+              }
+
+              /** Loads the balls. The game's own lines say exactly where the target ball is, so they win over the ball finder. */
+              void setup(Table t, double g, double k, double qx, double qy, boolean hit, float R) {
+                  int n = 1, target = -1;
+                  double tx = g + 2 * R * Math.cos(lastLine), ty = k + 2 * R * Math.sin(lastLine);
+                  order[0] = -1;
+                  put(0, qx, qy, R);
+                  for (int i = 0; i < t.n && n < Sim.MAX - 1; i++) {
+                      double x = t.x[i], y = t.y[i];
+                      if (Math.hypot(x - qx, y - qy) < R * 0.9) { order[0] = i; continue; }
+                      if (hit && Math.hypot(x - tx, y - ty) < R * 0.8) { x = tx; y = ty; target = n; }
+                      order[n] = i;
+                      put(n++, x, y, R);
+                  }
+                  if (hit && target < 0) { target = n; order[n] = -1; put(n++, tx, ty, R); }
+                  sim.n = n;
+                  // small reading errors can leave balls slightly inside each other: ease the less certain one away
+                  for (int pass = 0; pass < 4; pass++)
+                      for (int i = 0; i < n; i++)
+                          for (int j = i + 1; j < n; j++) {
+                              double dx = sim.x[j] - sim.x[i], dy = sim.y[j] - sim.y[i], q = Math.hypot(dx, dy);
+                              if (q >= 2 || q < 0.5) continue;
+                              double m = (2.0001 - q) / q;
+                              boolean fi = i == 0 || i == target, fj = j == target;
+                              double a = fi && !fj ? 0 : fj && !fi ? m : m / 2, b = m - a;
+                              sim.x[i] -= dx * a; sim.y[i] -= dy * a;
+                              sim.x[j] += dx * b; sim.y[j] += dy * b;
+                          }
+                  double w = (det.r - det.l) /
