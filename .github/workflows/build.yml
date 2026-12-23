@@ -19,1873 +19,227 @@ jobs:
       - name: Make signing key
         run: |
           [ -f sign.jks ] || keytool -genkeypair -keystore sign.jks -storetype JKS -storepass android -keypass android -alias aim -keyalg RSA -validity 10000 -dname CN=Aim
-      - name: Create project
+      - name: Unpack project
         run: |
-          mkdir -p src/main/java/com/aim/
-          cat > settings.gradle <<'EOF'
-          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
-          rootProject.name = 'aim'
-          EOF
-          cat > build.gradle <<'EOF'
-          plugins { id 'com.android.application' version '8.5.2' }
-          android {
-              namespace 'com.aim'
-              compileSdk 34
-              defaultConfig { applicationId 'com.aim'; minSdk 30; targetSdk 34; versionCode 4; versionName '4.0' }
-              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
-              signingConfigs {
-                  debug { storeFile file('sign.jks'); storePassword 'android'; keyAlias 'aim'; keyPassword 'android' }
-              }
-          }
-          EOF
-          cat > src/main/AndroidManifest.xml <<'EOF'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
-            <application android:label="Aim Lines">
-              <activity android:name=".Main" android:exported="true">
-                <intent-filter>
-                  <action android:name="android.intent.action.MAIN"/>
-                  <category android:name="android.intent.category.LAUNCHER"/>
-                </intent-filter>
-              </activity>
-              <service android:name=".Overlay" 
-                  android:foregroundServiceType="mediaProjection"/>
-            </application>
-          </manifest>
-          EOF
-          cat > src/main/java/com/aim/Main.java <<'EOF'
-          package com.aim;
-          import android.app.Activity;
-          import android.content.Intent;
-          import android.media.projection.*;
-          import android.net.Uri;
-          import android.os.*;
-          import android.provider.Settings;
-
-          public class Main extends Activity {
-              boolean asked;
-              protected void onResume() {
-                  super.onResume();
-                  if (!Settings.canDrawOverlays(this)) {
-                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                              Uri.parse("package:" + getPackageName())));
-                  } else if (!asked) {
-                      asked = true;
-                      MediaProjectionManager mm = getSystemService(MediaProjectionManager.class);
-                      Intent i = Build.VERSION.SDK_INT >= 34
-                              ? mm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-                              : mm.createScreenCaptureIntent();
-                      startActivityForResult(i, 1);
-                  }
-              }
-              protected void onActivityResult(int req, int code, Intent data) {
-                  if (code == RESULT_OK) {
-                      startForegroundService(new Intent(this, Overlay.class)
-                              .putExtra("code", code).putExtra("data", data));
-                  }
-                  finish();
-              }
-          }
-          EOF
-          cat > src/main/java/com/aim/Overlay.java <<'EOF'
-          package com.aim;
-          import android.app.*;
-          import android.content.*;
-          import android.content.pm.ServiceInfo;
-          import android.content.res.Configuration;
-          import android.graphics.*;
-          import android.graphics.drawable.GradientDrawable;
-          import android.hardware.display.*;
-          import android.media.*;
-          import android.media.projection.*;
-          import android.os.*;
-          import android.util.DisplayMetrics;
-          import android.view.*;
-          import android.widget.*;
-          import java.nio.ByteBuffer;
-
-          public class Overlay extends Service {
-              static final int PINK = 0xFFFF4FD8, AMBER = 0xFFFFC400, GREEN = 0xFF3DDC84, DARK = 0xF2171C24, SOFT = 0xFF2A323D;
-              static final int SIZE = 0, WHITE = 1, BOUNCE = 2, THICK = 3, CUE = 4, POWER = 5, FORCE = 6, SPIN = 7;
-              static final String[] NAMES = {"Ball size", "White level", "Cushion bounces shown", "Line thickness", "Show cue ball path",
-                      "Power shown before you pull (%)", "Your cue's Force", "Your cue's Spin"};
-              static final String[] KEYS = {"v0", "v1", "rails", "v3", "v4", "power", "force", "spin"};
-              static final int[] MIN = {14, 170, 0, 2, 0, 5, 0, 0};
-              static final int[] MAX = {36, 250, 6, 12, 1, 100, 12, 12};
-              static final int[] DEF = {22, 225, 4, 5, 1, 50, 9, 8};
-              static final float[] EDGE = {440 / 2340f, 255 / 1080f, 1898 / 2340f, 985 / 1080f};
-
-              final int[] val = DEF.clone();
-              final float[] table = EDGE.clone();
-              volatile Engine.View shown;
-              volatile long shownAt;
-              volatile String status = "Starting";
-              volatile boolean live;
-              boolean borders;
-
-              WindowManager wm;
-              SharedPreferences prefs;
-              Context themed;
-              Board board;
-              LinearLayout bar, panel;
-              TextView dot, statusView, infoView;
-              WindowManager.LayoutParams full, barAt, panelAt;
-              MediaProjection projection;
-              VirtualDisplay display;
-              ImageReader reader;
-              HandlerThread thread;
-              Handler worker;
-              final Engine engine = new Engine();
-              final Balls balls = new Balls();
-              final Gauge gauge = new Gauge();
-              HandlerThread ballThread;
-              Handler finder, main;
-              byte[] data = new byte[0], copy = new byte[0];
-              int sw, sh, stride, ox, oy;   // data holds only the table, starting at ox, oy
-              boolean have;                 // data holds a frame
-              volatile boolean looking, tuning;
-              long lastFrame, lastGood, changed;
-              int saved;
-              volatile String accuracy = "";
-              // measured on this phone
-              volatile float work, delay, rate;
-
-              public IBinder onBind(Intent i) { return null; }
-
-              public int onStartCommand(Intent in, int flags, int id) {
-                  if (projection != null) return START_NOT_STICKY;
-                  if (in == null) { stopSelf(); return START_NOT_STICKY; }
-                  NotificationChannel ch = new NotificationChannel("a", "Aim", NotificationManager.IMPORTANCE_LOW);
-                  getSystemService(NotificationManager.class).createNotificationChannel(ch);
-                  Notification n = new Notification.Builder(this, "a").setContentTitle("Aim Lines is watching the screen")
-                          .setSmallIcon(android.R.drawable.ic_menu_view).build();
-                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-
-                  prefs = getSharedPreferences("v3", 0);
-                  for (int i = 0; i < val.length; i++) val[i] = prefs.getInt(KEYS[i], DEF[i]);
-                  for (int i = 0; i < 4; i++) table[i] = prefs.getFloat("t" + i, EDGE[i]);
-                  main = new Handler(Looper.getMainLooper());
-                  engine.shots.load(prefs.getString("shots", ""));
-                  try {
-                      double[] c = Shots.split(prefs.getString("fit", "x"));
-                      if (c.length == Sim.COUNT) engine.constants = c;
-                  } catch (Exception e) { /* keep the starting values */ }
-                  gauge.travel = prefs.getFloat("travel", 480);
-                  accuracy = Shots.report(engine.shots.all(), engine.constants);
-
-                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-                  themed = new ContextThemeWrapper(this, android.R.style.Theme_Material);
-                  board = new Board(themed);
-                  full = params(-1, -1);
-                  full.alpha = 0.8f; // touches only reach the game when this is 0.8 or less
-                  full.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                  wm.addView(board, full);
-
-                  bar = new LinearLayout(themed);
-                  bar.setGravity(Gravity.CENTER_VERTICAL);
-                  bar.setBackground(round(DARK, 24));
-                  barAt = params(-2, -2);
-                  barAt.x = dp(8);
-                  barAt.y = metrics().heightPixels - dp(56);
-                  fillBar();
-                  wm.addView(bar, barAt);
-
-                  projection = getSystemService(MediaProjectionManager.class)
-                          .getMediaProjection(in.getIntExtra("code", 0), (Intent) in.getParcelableExtra("data"));
-                  projection.registerCallback(new MediaProjection.Callback() {
-                      public void onStop() { stopSelf(); }
-                  }, new Handler(Looper.getMainLooper()));
-                  ballThread = new HandlerThread("balls", android.os.Process.THREAD_PRIORITY_BACKGROUND);
-                  ballThread.start();
-                  finder = new Handler(ballThread.getLooper());
-                  thread = new HandlerThread("see", android.os.Process.THREAD_PRIORITY_DISPLAY);
-                  thread.start();
-                  worker = new Handler(thread.getLooper());
-                  worker.post(tick);
-                  main.post(refresh);
-                  return START_NOT_STICKY;
-              }
-
-              public void onDestroy() {
-                  if (worker != null) worker.removeCallbacksAndMessages(null);
-                  if (main != null) main.removeCallbacksAndMessages(null);
-                  if (thread != null) thread.quitSafely();
-                  if (ballThread != null) ballThread.quitSafely();
-                  if (display != null) display.release();
-                  if (projection != null) projection.stop();
-                  if (panel != null) wm.removeView(panel);
-                  if (bar != null) wm.removeView(bar);
-                  if (board != null) wm.removeView(board);
-              }
-
-              public void onConfigurationChanged(Configuration c) {
-                  super.onConfigurationChanged(c);
-                  if (bar == null) return;
-                  barAt.x = dp(8);
-                  barAt.y = metrics().heightPixels - dp(56);
-                  wm.updateViewLayout(bar, barAt);
-                  closePanel();
-                  fillBar();
-              }
-
-              // ---------- interface ----------
-
-              int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-
-              WindowManager.LayoutParams params(int w, int h) {
-                  WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
-                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                          | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                          | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                          PixelFormat.TRANSLUCENT);
-                  p.gravity = Gravity.TOP | Gravity.LEFT;
-                  p.layoutInDisplayCutoutMode = 3;
-                  p.setFitInsetsTypes(0);
-                  return p;
-              }
-
-              GradientDrawable round(int color, float radius) {
-                  GradientDrawable g = new GradientDrawable();
-                  g.setColor(color);
-                  g.setCornerRadius(dp(radius));
-                  return g;
-              }
-
-              TextView text(String s, int color, float size) {
-                  TextView t = new TextView(themed);
-                  t.setText(s);
-                  t.setTextColor(color);
-                  t.setTextSize(size);
-                  return t;
-              }
-
-              TextView chip(String s, int color, Runnable tap) {
-                  TextView t = text(s, color, 14);
-                  t.setPadding(dp(12), dp(11), dp(12), dp(11));
-                  t.setOnClickListener(v -> tap.run());
-                  return t;
-              }
-
-              /** Dragging `grip` moves the whole window. */
-              void movable(View grip, View window, WindowManager.LayoutParams at) {
-                  final float[] from = new float[4];
-                  grip.setOnTouchListener((v, e) -> {
-                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
-                          from[0] = e.getRawX();
-                          from[1] = e.getRawY();
-                          from[2] = at.x;
-                          from[3] = at.y;
-                      } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
-                          DisplayMetrics m = metrics();
-                          at.x = (int) Math.max(0, Math.min(m.widthPixels - dp(60), from[2] + e.getRawX() - from[0]));
-                          at.y = (int) Math.max(0, Math.min(m.heightPixels - dp(40), from[3] + e.getRawY() - from[1]));
-                          wm.updateViewLayout(window, at);
-                      }
-                      return true;
-                  });
-              }
-
-              void fillBar() {
-                  bar.removeAllViews();
-                  dot = text("\u25CF", live ? GREEN : Color.GRAY, 18);
-                  dot.setPadding(dp(14), dp(8), dp(8), dp(8));
-                  movable(dot, bar, barAt);
-                  bar.addView(dot);
-                  if (borders) {
-                      bar.addView(chip("Reset", Color.LTGRAY, () -> {
-                          for (int i = 0; i < 4; i++) table[i] = EDGE[i];
-                          saveTable();
-                          board.invalidate();
-                      }));
-                      bar.addView(chip("Done", GREEN, () -> setBorders(false)));
-                  } else {
-                      bar.addView(chip("Settings", Color.WHITE, () -> {
-                          if (panel == null) openPanel();
-                          else closePanel();
-                      }));
-                      bar.addView(chip("\u2715", Color.LTGRAY, this::stopSelf));
-                  }
-              }
-
-              void setBorders(boolean on) {
-                  borders = on;
-                  closePanel();
-                  if (on) full.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                  else full.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                  wm.updateViewLayout(board, full);
-                  fillBar();
-                  board.invalidate();
-              }
-
-              void closePanel() {
-                  if (panel == null) return;
-                  wm.removeView(panel);
-                  panel = null;
-                  statusView = infoView = null;
-              }
-
-              void openPanel() {
-                  panel = new LinearLayout(themed);
-                  panel.setOrientation(LinearLayout.VERTICAL);
-                  panel.setBackground(round(DARK, 18));
-                  panel.setPadding(dp(16), 0, dp(16), dp(12));
-                  DisplayMetrics m = metrics();
-                  panelAt = params(Math.min(dp(290), m.widthPixels - dp(20)), -2);
-                  panelAt.x = (m.widthPixels - panelAt.width) / 2;
-                  panelAt.y = dp(12);
-
-                  LinearLayout head = new LinearLayout(themed);
-                  head.setGravity(Gravity.CENTER_VERTICAL);
-                  TextView title = text("\u2261  Drag to move", Color.LTGRAY, 14);
-                  title.setPadding(0, dp(12), 0, dp(12));
-                  movable(title, panel, panelAt);
-                  head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-                  head.addView(chip("Done", GREEN, this::closePanel));
-                  panel.addView(head);
-
-                  LinearLayout list = new LinearLayout(themed);
-                  list.setOrientation(LinearLayout.VERTICAL);
-                  statusView = text(status, live ? GREEN : AMBER, 13);
-                  list.addView(statusView);
-                  infoView = text(info(), Color.LTGRAY, 12);
-                  list.addView(infoView);
-                  for (int i = 0; i < val.length; i++) row(list, i);
-                  LinearLayout buttons = new LinearLayout(themed);
-                  buttons.setPadding(0, dp(12), 0, 0);
-                  TextView move = chip("Move borders", Color.WHITE, () -> setBorders(true));
-                  move.setBackground(round(SOFT, 12));
-                  buttons.addView(move);
-                  buttons.addView(chip("Reset all", Color.LTGRAY, () -> {
-                      for (int i = 0; i < val.length; i++) { val[i] = DEF[i]; prefs.edit().putInt(KEYS[i], val[i]).apply(); }
-                      closePanel();
-                      openPanel();
-                  }));
-                  list.addView(buttons);
-                  LinearLayout more = new LinearLayout(themed);
-                  more.addView(chip("Copy shot log", Color.LTGRAY, () -> {
-                      String log = "constants " + Shots.join(engine.constants) + "\n" + info() + "\n" + engine.shots.save();
-                      ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Aim Lines shots", log));
-                      Toast.makeText(this, "Shot log copied", Toast.LENGTH_SHORT).show();
-                  }));
-                  more.addView(chip("Forget shots", Color.LTGRAY, () -> {
-                      engine.shots.load("");
-                      engine.constants = Sim.DEF.clone();
-                      accuracy = Shots.report(engine.shots.all(), engine.constants);
-                      prefs.edit().remove("shots").remove("fit").apply();
-                  }));
-                  list.addView(more);
-                  ScrollView scroll = new ScrollView(themed);
-                  scroll.addView(list);
-                  panel.addView(scroll, new LinearLayout.LayoutParams(-1, Math.min(dp(330), m.heightPixels - dp(90))));
-                  wm.addView(panel, panelAt);
-              }
-
-              String info() {
-                  return (gauge.power < 0 ? "Power slider: not readable" : "Power slider: " + Math.round(gauge.power * 100) + "%")
-                          + ", spin: " + Math.round(gauge.side * 100) + " side, " + Math.round(gauge.top * 100) + " top"
-                          + "\nBalls found: " + engine.table.n
-                          + "\nSpeed: " + Math.round(rate) + " frames/s, " + Math.round(work) + " ms work, " + Math.round(delay) + " ms behind"
-                          + "\n" + accuracy + (tuning ? " (tuning now)" : "");
-              }
-
-              String shownValue(int k) { return k == CUE ? (val[k] == 1 ? "On" : "Off") : "" + val[k]; }
-
-              void row(LinearLayout list, int k) {
-                  LinearLayout line = new LinearLayout(themed);
-                  line.setPadding(0, dp(12), 0, 0);
-                  line.addView(text(NAMES[k], Color.WHITE, 14), new LinearLayout.LayoutParams(0, -2, 1));
-                  TextView value = text(shownValue(k), AMBER, 14);
-                  line.addView(value);
-                  list.addView(line);
-                  SeekBar s = new SeekBar(themed);
-                  s.setMax(MAX[k] - MIN[k]);
-                  s.setProgress(val[k] - MIN[k]);
-                  s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                      public void onProgressChanged(SeekBar b, int p, boolean user) {
-                          val[k] = MIN[k] + p;
-                          value.setText(shownValue(k));
-                          prefs.edit().putInt(KEYS[k], val[k]).apply();
-                          board.invalidate();
-                      }
-                      public void onStartTrackingTouch(SeekBar b) {}
-                      public void onStopTrackingTouch(SeekBar b) {}
-                  });
-                  list.addView(s);
-              }
-
-              void saveTable() {
-                  SharedPreferences.Editor e = prefs.edit();
-                  for (int i = 0; i < 4; i++) e.putFloat("t" + i, table[i]);
-                  e.apply();
-              }
-
-              DisplayMetrics metrics() {
-                  DisplayMetrics m = new DisplayMetrics();
-                  getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(m);
-                  return m;
-              }
-
-              // ---------- watching the screen ----------
-
-              /** Runs several times a second: keeps the ball finder fed and covers moments when the screen is still. */
-              final Runnable tick = new Runnable() {
-                  public void run() {
-                      try {
-                          capture();
-                          if (have) {
-                              if (System.nanoTime() - lastFrame > 100e6) process(System.nanoTime(), false);
-                              look();
-                          }
-                      } catch (Exception e) {
-                          fail(e);
-                      }
-                      worker.postDelayed(this, 150);
-                  }
-              };
-
-              final Runnable refresh = new Runnable() {
-                  public void run() {
-                      dot.setTextColor(live ? GREEN : Color.GRAY);
-                      if (statusView != null) {
-                          put(statusView, status);
-                          statusView.setTextColor(live ? GREEN : AMBER);
-                          put(infoView, info());
-                      }
-                      main.postDelayed(this, 300);
-                  }
-              };
-
-              static void put(TextView t, String s) { if (!s.contentEquals(t.getText())) t.setText(s); }
-
-              void fail(Exception e) {
-                  status = "Error: " + e;
-                  live = false;
-              }
-
-              void capture() {
-                  DisplayMetrics m = metrics();
-                  int w = m.widthPixels, h = m.heightPixels;
-                  if (w == sw && h == sh) return;
-                  sw = w;
-                  sh = h;
-                  have = false;
-                  ImageReader old = reader;
-                  reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
-                  reader.setOnImageAvailableListener(this::arrived, worker);
-                  if (display == null) {
-                      display = projection.createVirtualDisplay("aim", w, h, m.densityDpi,
-                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, worker);
-                  } else {
-                      display.resize(w, h, m.densityDpi);
-                      display.setSurface(reader.getSurface());
-                  }
-                  if (old != null) old.close();
-                  if (w < h) {
-                      live = false;
-                      shown = null;
-                      board.postInvalidate();
-                      status = "Open your game to start";
-                  }
-              }
-
-              /** A new frame. Older unread ones are thrown away, so work never queues up. */
-              void arrived(ImageReader from) {
-                  if (from != reader) return;
-                  try (Image img = from.acquireLatestImage()) {
-                      if (img == null || sw < sh || img.getWidth() != sw) return;
-                      Image.Plane plane = img.getPlanes()[0];
-                      ByteBuffer buf = plane.getBuffer();
-                      int row = plane.getRowStride();
-                      int x0 = Math.max(0, (int) (table[0] * sw) - 8), x1 = Math.min(sw, (int) (table[2] * sw) + 8);
-                      int y0 = Math.max(0, (int) (table[1] * sh) - 8), y1 = Math.min(sh, (int) (table[3] * sh) + 8);
-                      stride = (x1 - x0) * 4;
-                      ox = x0;
-                      oy = y0;
-                      int need = stride * (y1 - y0);
-                      if (data.length != need) data = new byte[need];
-                      for (int y = y0; y < y1; y++) {
-                          buf.position(y * row + x0 * 4);
-                          buf.get(data, (y - y0) * stride, stride);
-                      }
-                      gauge.read(buf, row, sw, sh);
-                      have = true;
-                      long now = System.nanoTime(), stamp = img.getTimestamp();
-                      if (now - lastFrame < 500e6) rate += (1e9f / Math.max(1, now - lastFrame) - rate) * 0.05f;
-                      lastFrame = now;
-                      process(stamp > now - 1e9 && stamp <= now ? stamp : now, true);
-                      work += ((System.nanoTime() - now) / 1e6f - work) * 0.05f;
-                  } catch (Exception e) {
-                      fail(e);
-                  }
-              }
-
-              void process(long stamp, boolean fresh) {
-                  long now = System.nanoTime();
-                  Detector d = engine.det;
-                  d.l = table[0] * sw;
-                  d.t = table[1] * sh;
-                  d.r = table[2] * sw;
-                  d.b = table[3] * sh;
-                  d.R = val[SIZE] * sh / 1080f;
-                  d.level = val[WHITE];
-                  d.ox = ox;
-                  d.oy = oy;
-                  engine.maxRails = val[BOUNCE];
-                  engine.planned = val[POWER] / 100.0;
-                  engine.force = val[FORCE];
-                  engine.spin = val[SPIN];
-                  Engine.View v = engine.frame(data, stride, stride / 4, data.length / stride, gauge.power, gauge.side, gauge.top, now);
-                  status = engine.status;
-                  live = engine.live;
-                  if (live) lastGood = now;
-                  else if (now - lastGood > 250e6) v = null; // hold through short misses, then clear
-                  if (v != shown) {
-                      shown = v;
-                      shownAt = fresh ? stamp : 0;
-                      board.postInvalidateOnAnimation();
-                  }
-                  if (engine.recorded != saved) {
-                      saved = engine.recorded;
-                      learn();
-                  }
-              }
-
-              /** Hands a copy of the table to the ball finder's own thread. */
-              void look() {
-                  if (looking) return;
-                  looking = true;
-                  if (copy.length != data.length) copy = new byte[data.length];
-                  System.arraycopy(data, 0, copy, 0, data.length);
-                  Detector d = engine.det;
-                  float l = d.l, t = d.t, r = d.r, b = d.b, R = d.R;
-                  int st = stride, x = ox, y = oy;
-                  finder.post(() -> {
-                      try {
-                          int before = balls.version;
-                          balls.look(copy, st, x, y, l, t, r, b, R);
-                          Engine.Table n = new Engine.Table();
-                          n.x = new float[Balls.MAX];
-                          n.y = new float[Balls.MAX];
-                          n.color = new int[Balls.MAX];
-                          for (int i = 0; i < balls.n; i++) {
-                              if (balls.seen[i] < 2) continue;
-                              n.x[n.n] = balls.x[i];
-                              n.y[n.n] = balls.y[i];
-                              n.color[n.n++] = balls.color[i];
-                          }
-                          if (balls.version != before || n.n != engine.table.n) changed = System.nanoTime();
-                          n.version = balls.version * 32 + n.n;
-                          n.at = changed;
-                          engine.table = n;
-                      } catch (Exception e) {
-                          fail(e);
-                      }
-                      looking = false;
-                  });
-              }
-
-              /** After a recorded shot: save it, and every few shots fit the physics again. */
-              void learn() {
-                  Shots.Shot[] all = engine.shots.all();
-                  prefs.edit().putString("shots", engine.shots.save()).putFloat("travel", (float) gauge.travel).apply();
-                  accuracy = Shots.report(all, engine.constants);
-                  if (tuning || all.length < Shots.NEED || all.length % 4 != 0) return;
-                  tuning = true;
-                  Thread t = new Thread(() -> {
-                      android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST);
-                      try {
-                          double[] c = Shots.fit(all, engine.constants);
-                          if (c != null && engine.shots.all().length > 0) {
-                              engine.constants = c;
-                              prefs.edit().putString("fit", Shots.join(c)).apply();
-                          }
-                          accuracy = Shots.report(engine.shots.all(), engine.constants);
-                      } catch (Exception e) {
-                          accuracy = "Tuning failed: " + e;
-                      }
-                      tuning = false;
-                  });
-                  t.start();
-              }
-
-              // ---------- lines ----------
-
-              class Board extends View {
-                  final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-                  final int[] at = new int[2];
-                  int held = -1;
-                  float dx, dy;
-
-                  Board(Context c) { super(c); }
-
-                  // corners: 0 top left, 1 top right, 2 bottom right, 3 bottom left
-                  int ix(int k) { return k == 0 || k == 3 ? 0 : 2; }
-                  int iy(int k) { return k < 2 ? 1 : 3; }
-                  float px(int k) { return table[ix(k)] * metrics().widthPixels; }
-                  float py(int k) { return table[iy(k)] * metrics().heightPixels; }
-                  float hx(int k) { return px(k) + (ix(k) == 0 ? -dp(24) : dp(24)); }
-                  float hy(int k) { return py(k) + (iy(k) == 1 ? -dp(24) : dp(24)); }
-
-                  public boolean onTouchEvent(MotionEvent e) {
-                      float x = e.getRawX(), y = e.getRawY();
-                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
-                          held = -1;
-                          double best = dp(60);
-                          for (int k = 0; k < 4; k++) {
-                              double q = Math.hypot(x - hx(k), y - hy(k));
-                              if (q < best) { best = q; held = k; dx = px(k) - x; dy = py(k) - y; }
-                          }
-                      } else if (e.getAction() == MotionEvent.ACTION_MOVE && held >= 0) {
-                          DisplayMetrics m = metrics();
-                          float nx = (x + dx) / m.widthPixels, ny = (y + dy) / m.heightPixels;
-                          table[ix(held)] = ix(held) == 0 ? Math.max(0, Math.min(0.45f, nx)) : Math.max(0.55f, Math.min(1, nx));
-                          table[iy(held)] = iy(held) == 1 ? Math.max(0, Math.min(0.45f, ny)) : Math.max(0.55f, Math.min(1, ny));
-                          invalidate();
-                      } else if (e.getAction() == MotionEvent.ACTION_UP) {
-                          held = -1;
-                          saveTable();
-                      }
-                      return true;
-                  }
-
-                  final Path cue = new Path(), end = new Path(), rings = new Path();
-                  Engine.View built;
-
-                  void build(Path path, float[] pts) {
-                      path.rewind();
-                      boolean on = false;
-                      for (int i = 0; i + 1 < pts.length; i += 2) {
-                          if (Float.isNaN(pts[i])) { on = false; continue; }
-                          if (on) path.lineTo(pts[i], pts[i + 1]);
-                          else path.moveTo(pts[i], pts[i + 1]);
-                          on = true;
-                      }
-                  }
-
-                  void line(Canvas c, Path path, int color, float width) {
-                      p.setStyle(Paint.Style.STROKE);
-                      p.setStrokeCap(Paint.Cap.ROUND);
-                      p.setStrokeJoin(Paint.Join.ROUND);
-                      p.setColor(0x99000000);
-                      p.setStrokeWidth(width + 4);
-                      c.drawPath(path, p);
-                      p.setColor(color);
-                      p.setStrokeWidth(width);
-                      c.drawPath(path, p);
-                  }
-
-                  protected void onDraw(Canvas c) {
-                      getLocationOnScreen(at);
-                      c.translate(-at[0], -at[1]);
-                      Engine.View v = shown;
-                      if (v != null && !borders) {
-                          if (v != built) {
-                              built = v;
-                              build(cue, v.cue);
-                              build(end, v.end);
-                              build(rings, v.rings);
-                              if (shownAt > 0) delay += ((System.nanoTime() - shownAt) / 1e6f - delay) * 0.05f;
-                          }
-                          if (val[CUE] == 1) {
-                              line(c, cue, PINK, val[THICK]);
-                              line(c, end, PINK, v.scratch ? 6 : 3);
-                          }
-                          line(c, rings, GREEN, 6);
-                      }
-                      if (!borders) return;
-                      p.setStyle(Paint.Style.STROKE);
-                      p.setStrokeWidth(3);
-                      p.setColor(PINK);
-                      c.drawRect(px(0), py(0), px(2), py(2), p);
-                      for (int k = 0; k < 4; k++) c.drawLine(px(k), py(k), hx(k), hy(k), p);
-                      p.setStyle(Paint.Style.FILL);
-                      for (int k = 0; k < 4; k++) c.drawCircle(hx(k), hy(k), dp(13), p);
-                      p.setColor(Color.WHITE);
-                      p.setTextSize(dp(15));
-                      p.setTextAlign(Paint.Align.CENTER);
-                      p.setShadowLayer(6, 0, 0, Color.BLACK);
-                      c.drawText("Line the box up with the inside edge of the cushions", (px(0) + px(2)) / 2, (py(0) + py(2)) / 2, p);
-                      p.clearShadowLayer();
-                  }
-              }
-          }
-          EOF
-          cat > src/main/java/com/aim/Detector.java <<'EOF'
-          package com.aim;
-
-          /** Finds the game's own aiming ring and guide lines. Plain Java, no Android classes. */
-          public class Detector {
-              public static class Result {
-                  public String status = "";
-                  public boolean ok, hit;        // hit: the ring is touching an object ball
-                  public float gx, gy;           // ring centre: where the cue ball is at contact
-                  public float cx, cy;           // cue ball
-                  public double aim, line;       // aim direction, object ball direction (radians)
-                  public float cutDeg, aimEnd, objEnd, cueEnd; // lengths of the game's own lines from the ring
-                  public double cueLine;
-              }
-
-              // settings, in screen pixels
-              public float l, t, r, b, R = 22;
-              public int level = 225;
-
-              byte[] d;
-              int stride, w, h;
-
-              public int ox, oy; // screen position of the first pixel in the data
-
-              boolean white(float fx, float fy) {
-                  int x = (int) (fx + 0.5f) - ox, y = (int) (fy + 0.5f) - oy;
-                  if (x < 0 || y < 0 || x >= w || y >= h) return false;
-                  int o = y * stride + x * 4;
-                  int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
-                  int lo = Math.min(p, Math.min(q, s));
-                  return lo >= level && Math.max(p, Math.max(q, s)) - lo <= 16;
-              }
-
-              boolean light(float fx, float fy) {
-                  int x = (int) (fx + 0.5f) - ox, y = (int) (fy + 0.5f) - oy;
-                  if (x < 0 || y < 0 || x >= w || y >= h) return false;
-                  int o = y * stride + x * 4;
-                  int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
-                  int lo = Math.min(p, Math.min(q, s));
-                  return lo >= 140 && Math.max(p, Math.max(q, s)) - lo <= 75;
-              }
-
-              static final int N = 48;
-              static final float[] CO = new float[N], SI = new float[N];
-              static {
-                  for (int i = 0; i < N; i++) {
-                      // visit angles in a scattered order so misses show up early
-                      double a = (i * 17 % N) * 2 * Math.PI / N;
-                      CO[i] = (float) Math.cos(a);
-                      SI[i] = (float) Math.sin(a);
-                  }
-              }
-
-              float ring(float x, float y, float rad, float need) {
-                  int miss = 0, max = (int) (N * (1 - need));
-                  for (int i = 0; i < N; i++) {
-                      if (!white(x + CO[i] * rad, y + SI[i] * rad)) miss++;
-                      // a real ring never misses most of its first few samples
-                      if (miss > max || (i < 12 && miss > 4 + i / 4)) return 0;
-                  }
-                  int in = 0, out = 0;
-                  for (int i = 0; i < N; i++) {
-                      if (white(x + CO[i] * R * 0.62f, y + SI[i] * R * 0.62f)) in++;
-                      if (white(x + CO[i] * R * 1.32f, y + SI[i] * R * 1.32f)) out++;
-                  }
-                  if (in > N * 0.35f || out > N * 0.35f) return 0;
-                  return 1 - miss / (float) N;
-              }
-
-              boolean locked;
-              float lastX, lastY, prevX, prevY, best, bx, by, brad;
-
-              void scan(float x0, float y0, float x1, float y1) {
-                  for (float y = y0; y <= y1; y += 2)
-                      for (float x = x0; x <= x1; x += 2)
-                          for (int k = -1; k <= 1; k++) {
-                              float q = R * 0.96f + k * 1.5f;
-                              if (!white(x, y - q) && !white(x, y + q)) continue; // cheap test first
-                              float f = ring(x, y, q, Math.max(0.72f, best));
-                              if (f > best) { best = f; bx = x; by = y; brad = q; }
-                          }
-              }
-
-              /** Distance at which the white line starting near s0 ends, or 0 if there is none. */
-              float run(float x, float y, float ux, float uy, float s0) {
-                  float last = 0;
-                  int hit = 0;
-                  for (float s = s0; s < 4000; s++) {
-                      if (white(x + ux * s, y + uy * s)) { last = s; hit++; }
-                      else if (s - Math.max(last, s0) > 5) break;
-                  }
-                  return hit > (last - s0) * 0.7f ? last : 0;
-              }
-
-              int lum(float fx, float fy) {
-                  int x = (int) (fx + 0.5f) - ox, y = (int) (fy + 0.5f) - oy;
-                  if (x < 0 || y < 0 || x >= w || y >= h) return 0;
-                  int o = y * stride + x * 4;
-                  return ((d[o] & 255) + (d[o + 1] & 255) + (d[o + 2] & 255)) / 3;
-              }
-
-              /** A ball has a darker edge all round. Bare felt at the end of a line doesn't. */
-              boolean rim(float x, float y) {
-                  int in = 0, dark = 0;
-                  for (int k = 0; k < N; k++) in += lum(x + CO[k] * R * 0.6f, y + SI[k] * R * 0.6f);
-                  for (int k = 0; k < N; k++)
-                      for (float q = 0.9f; q < 1.2f; q += 0.08f)
-                          if (lum(x + CO[k] * R * q, y + SI[k] * R * q) < in / N - 30) { dark++; break; }
-                  return dark > N * 0.6f;
-              }
-
-              /** Corrects a line's angle using the middle of the white stroke along its length. */
-              double fit(float x, float y, double ang, float s0, float s1) {
-                  for (int pass = 0; pass < 2; pass++) {
-                      float ux = (float) Math.cos(ang), uy = (float) Math.sin(ang);
-                      double n = 0, a = 0, c = 0, aa = 0, ac = 0;
-                      for (float s = s0; s <= s1; s++) {
-                          float sum = 0;
-                          int k = 0;
-                          for (float q = -5; q <= 5; q += 0.5f)
-                              if (white(x + ux * s - uy * q, y + uy * s + ux * q)) { sum += q; k++; }
-                          if (k < 3 || k > 16) continue;
-                          double o = sum / k;
-                          n++; a += s; c += o; aa += s * s; ac += s * o;
-                      }
-                      double den = n * aa - a * a;
-                      if (n < 8 || den <= 0) return ang;
-                      ang += Math.atan((n * ac - a * c) / den);
-                  }
-                  return ang;
-              }
-
-              static double wrap(double a) {
-                  while (a > Math.PI) a -= 2 * Math.PI;
-                  while (a < -Math.PI) a += 2 * Math.PI;
-                  return a;
-              }
-
-              public Result detect(byte[] data, int stride, int w, int h) {
-                  this.d = data; this.stride = stride; this.w = w; this.h = h;
-                  Result res = new Result();
-                  if (r - l < 10 * R || b - t < 8 * R) { res.status = "Borders are too small"; return res; }
-
-                  // 1. the ghost ball ring
-                  float x0 = l + R * 0.6f, y0 = t + R * 0.6f, x1 = r - R * 0.6f, y1 = b - R * 0.6f;
-                  best = 0;
-                  if (locked) { // look around where the ring was heading first
-                      float px = lastX + (lastX - prevX), py = lastY + (lastY - prevY), q = R * 1.5f;
-                      scan(Math.max(x0, px - q), Math.max(y0, py - q), Math.min(x1, px + q), Math.min(y1, py + q));
-                  }
-                  boolean near = best > 0;
-                  if (!near) scan(x0, y0, x1, y1);
-                  if (best == 0) { locked = false; res.status = "Waiting for the aiming ring"; return res; }
-                  float gx = bx, gy = by, rad = brad;
-                  for (int pass = 0; pass < 6; pass++) {
-                      double sx = 0, sy = 0, sr = 0;
-                      int n = 0;
-                      for (int i = 0; i < 180; i++) {
-                          double a = i * Math.PI / 90;
-                          float c = (float) Math.cos(a), s = (float) Math.sin(a), sum = 0;
-                          int k = 0;
-                          for (float q = -6; q <= 6; q += 0.5f)
-                              if (white(gx + c * (rad + q), gy + s * (rad + q))) { sum += q; k++; }
-                          if (k < 3 || k > 16) continue;
-                          double e = sum / k;
-                          sx += e * c; sy += e * s; sr += e; n++;
-                      }
-                      if (n < 60) break;
-                      gx += 2 * sx / n; gy += 2 * sy / n; rad += sr / n;
-                  }
-                  prevX = near ? lastX : gx; prevY = near ? lastY : gy;
-                  lastX = gx; lastY = gy;
-                  locked = true;
-
-                  // 2. the aim line, which ends in the middle of the cue ball
-                  double aim = 0;
-                  float far = 0;
-                  for (int i = 0; i < 1440; i++) {
-                      double a = i * Math.PI / 720;
-                      float c = (float) Math.cos(a), s = (float) Math.sin(a);
-                      float e = run(gx, gy, c, s, R * 1.25f);
-                      if (e < R * 1.25f + 4 || e <= far) continue;
-                      int lit = 0;
-                      for (int k = 0; k < N; k++)
-                          if (light(gx + c * e + CO[k] * R * 0.6f, gy + s * e + SI[k] * R * 0.6f)) lit++;
-                      if (lit >= N * 0.8f && rim(gx + c * e, gy + s * e)) { far = e; aim = a; }
-                  }
-                  if (far == 0) { res.status = "Ring found, cue ball line not clear"; return res; }
-                  aim = fit(gx, gy, aim, R * 1.35f, far - 3);
-                  double dir = aim + Math.PI;
-
-                  // 3. object ball line and cue ball line are always at right angles: search for both together
-                  float top = 0;
-                  double sum = 0;
-                  int cnt = 0;
-                  for (int i = -356; i <= 356; i++) {
-                      double a = i * Math.PI / 720;
-                      float s = score(gx, gy, dir + a, i);
-                      if (s > top + 3) { top = s; sum = a; cnt = 1; }
-                      else if (cnt > 0 && s >= top - 3 && Math.abs(a - sum / cnt) < 0.08) { sum += a; cnt++; if (s > top) top = s; }
-                  }
-                  boolean cushion = gx < l + R + 5 || gx > r - R - 5 || gy < t + R + 5 || gy > b - R - 5;
-                  res.gx = gx; res.gy = gy;
-                  res.aim = dir;
-                  res.aimEnd = far;
-                  res.cx = gx + (float) Math.cos(aim) * far;
-                  res.cy = gy + (float) Math.sin(aim) * far;
-                  if (top < R * 1.6f) {
-                      if (!cushion) { res.status = "Ring found, ball line not clear"; return res; }
-                      res.ok = true;
-                      res.status = "Tracking cushion shot";
-                      return res;
-                  }
-                  double off = sum / cnt, v = dir + off;
-                  double side = off > 0 ? -Math.PI / 2 : Math.PI / 2;
-                  float oe = objEnd(gx, gy, v), ce = cueEnd(gx, gy, v + side);
-                  float ol = Math.max(0, oe - 2 * R), cl = Math.max(0, ce - R * 1.3f);
-                  double wo = ol < R * 0.7f ? 0 : ol * ol * ol, wc = cl < R * 0.7f ? 0 : cl * cl * cl;
-                  double fo = wo > 0 ? wrap(fit(gx, gy, v, 2 * R + 2, oe - 3) - v) : 0;
-                  double fc = wc > 0 ? wrap(fit(gx, gy, v + side, R * 1.4f, ce - 3) - v - side) : 0;
-                  if (Math.abs(fo) > 0.06) wo = 0;
-                  if (Math.abs(fc) > 0.06) wc = 0;
-                  if (wo + wc > 0) v += (fo * wo + fc * wc) / (wo + wc);
-
-                  res.ok = true;
-                  res.status = "Tracking";
-                  res.hit = true;
-                  res.line = v;
-                  res.cueLine = v + side;
-                  res.objEnd = Math.max(2 * R, oe);
-                  res.cueEnd = ce;
-                  res.cutDeg = (float) Math.toDegrees(Math.abs(wrap(v - dir)));
-                  return res;
-              }
-
-              float objEnd(float gx, float gy, double v) {
-                  return run(gx, gy, (float) Math.cos(v), (float) Math.sin(v), 2 * R + 2);
-              }
-
-              /** End of the cue ball's line. White patches on a ball are wider than a line, so they are refused. */
-              float cueEnd(float gx, float gy, double v) {
-                  float c = (float) Math.cos(v), s = (float) Math.sin(v), e = run(gx, gy, c, s, R * 1.3f);
-                  if (e == 0) return 0;
-                  int wide = 0, gaps = 0;
-                  for (float q = R * 1.3f; q < Math.min(e, R * 2.4f); q++) if (!white(gx + c * q, gy + s * q)) gaps++;
-                  if (gaps > R * 0.35f) return 0; // the real line leaves the ring without a break
-                  for (float q = R * 1.35f; q < R * 2; q += 2)
-                      for (int k = -7; k <= 7; k += 14)
-                          if (white(gx + c * q - s * k, gy + s * q + c * k)) wide++;
-                  return wide > 2 ? 0 : e;
-              }
-
-              float score(float gx, float gy, double v, int side) {
-                  float s = Math.max(0, objEnd(gx, gy, v) - 2 * R);
-                  double c = v + (side > 0 ? -Math.PI / 2 : Math.PI / 2);
-                  return s + Math.max(0, cueEnd(gx, gy, c) - R * 1.3f);
-              }
-          }
-          EOF
-          cat > src/main/java/com/aim/Euro.java <<'EOF'
-          package com.aim;
-
-          /** One Euro filter: heavy smoothing when still, almost none when moving. */
-          public class Euro {
-              final double min, beta, dead;
-              double x, dx, out;
-              long last;
-              boolean on;
-
-              Euro(double min, double beta, double dead) { this.min = min; this.beta = beta; this.dead = dead; }
-
-              void reset() { on = false; }
-
-              static double alpha(double cut, double dt) { double r = 2 * Math.PI * cut * dt; return r / (r + 1); }
-
-              /** `snap`: a change this large is a real jump, so follow it at once. */
-              double add(double v, long nanos, double snap) {
-                  double dt = Math.max(0.002, Math.min(0.1, (nanos - last) / 1e9));
-                  last = nanos;
-                  if (!on || Math.abs(v - x) > snap) { on = true; dx = 0; x = out = v; return v; }
-                  dx += alpha(4, dt) * ((v - x) / dt - dx);
-                  x += alpha(min + beta * Math.abs(dx), dt) * (v - x);
-                  if (Math.abs(x - out) > dead) out = x; // ignore changes too small to see
-                  return out;
-              }
-          }
-          EOF
-          cat > src/main/java/com/aim/Sim.java <<'EOF'
-          package com.aim;
-
-          /**
-           * Event-based pool simulation. Lengths are in ball radii, so it fits any screen.
-           * Between events every ball moves on an exact parabola, so nothing can be skipped over.
-           */
-          public class Sim {
-              // tunable constants
-              static final int VMAX = 0, CURVE = 1, SLIDE = 2, ROLL = 3, SIDE = 4, EBALL = 5, MUBALL = 6, ECUSH = 7,
-                      MUCUSH = 8, SPIN = 9, CORNER = 10, MIDDLE = 11, KEEP = 12, COUNT = 13;
-              static final String[] NAMES = {"Top speed", "Power curve", "Sliding friction", "Rolling friction", "Side spin fade",
-                      "Ball bounce", "Ball friction (throw)", "Cushion bounce", "Cushion grip", "Spin strength",
-                      "Corner pocket size", "Middle pocket size", "Roll kept off cushion"};
-              // starting values from measured real tables, in ball radii and seconds; pockets measured from the game's picture
-              static final double[] DEF = {245, 1.0, 68.6, 3.43, 10, 0.95, 0.06, 0.75, 0.14, 1.25, 2.14, 1.68, 0.5};
-              static final double[] LO = {80, 0.6, 20, 1, 1, 0.80, 0, 0.45, 0, 0.3, 1.8, 1.4, 0};
-              static final double[] HI = {600, 2.2, 200, 15, 60, 1.0, 0.2, 1.0, 0.5, 2.5, 2.4, 2.0, 1};
-
-              static final int MAX = 24;
-              double[] c = DEF.clone();
-              public int n;
-              public final double[] x = new double[MAX], y = new double[MAX];
-              final double[] vx = new double[MAX], vy = new double[MAX], wx = new double[MAX], wy = new double[MAX], s = new double[MAX];
-              final double[] ax = new double[MAX], ay = new double[MAX], end = new double[MAX];
-              public final int[] pocket = new int[MAX]; // -1 on the table
-              double w, h;
-              // cue ball path: points, and how many cushions had been hit by each
-              public final double[] path = new double[1200];
-              public final int[] rails = new int[600];
-              public int points, events, contact; // contact: point where the cue ball first touches a ball, or -1
-              int bounces;
-              boolean trace = true;
-
-              double[][] seg; // ax, ay, dx, dy, length, nx, ny (n points into the table)
-              double[][] post, hole;
-
-              void table(double w, double h) {
-                  if (this.w == w && this.h == h && seg != null) return;
-                  this.w = w;
-                  this.h = h;
-                  double k = 2.55, q = 1.18, d = 1.32, m = 2.02, j = 1.68, x = w / 2;
-                  double[][] one = { // top rail, left half: nose, corner jaw, middle jaw; then left rail
-                          {k, 0, x - m, 0}, {q, -d, k, 0}, {x - m, 0, x - j, -d}, {0, k, 0, h - k}, {-d, q, 0, k}, {0, h - k, -d, h - q}};
-                  double[][] all = new double[18][];
-                  int a = 0;
-                  for (int i = 0; i < 6; i++) {
-                      double[] o = one[i];
-                      all[a++] = o;
-                      all[a++] = new double[]{w - o[0], o[1], w - o[2], o[3]};
-                      if (i < 3) {
-                          all[a++] = new double[]{o[0], h - o[1], o[2], h - o[3]};
-                          all[a++] = new double[]{w - o[0], h - o[1], w - o[2], h - o[3]};
-                      }
-                  }
-                  seg = new double[a][];
-                  for (int i = 0; i < a; i++) {
-                      double[] o = all[i];
-                      double dx = o[2] - o[0], dy = o[3] - o[1], l = Math.hypot(dx, dy), nx = -dy / l, ny = dx / l;
-                      boolean jaw = i >= 4 && i < 12 || i >= 14;
-                      // noses face the middle of the table, jaws face their own pocket mouth
-                      double tx = w / 2, ty = h / 2;
-                      if (jaw) {
-                          double mx = (o[0] + o[2]) / 2, my = (o[1] + o[3]) / 2;
-                          if (Math.abs(mx - w / 2) < 4) { tx = w / 2; ty = my; }
-                          else { tx = mx < w / 2 ? 0 : w; ty = my < h / 2 ? 0 : h; }
-                      }
-                      if ((tx - o[0]) * nx + (ty - o[1]) * ny < 0) { nx = -nx; ny = -ny; }
-                      seg[i] = new double[]{o[0], o[1], dx / l, dy / l, l, nx, ny};
-                  }
-                  post = new double[][]{{k, 0}, {w - k, 0}, {k, h}, {w - k, h}, {0, k}, {0, h - k}, {w, k}, {w, h - k},
-                          {x - m, 0}, {x + m, 0}, {x - m, h}, {x + m, h}};
-                  hole = new double[][]{{-1, -1}, {w + 1, -1}, {-1, h + 1}, {w + 1, h + 1}, {x, -1.82}, {x, h + 1.82}};
-              }
-
-              /** Speed of the cue ball for a power of 0..1 and a cue Force of 0..10. */
-              double speed(double power, double force) {
-                  // how the game scales Force isn't published: assumes 3% per bar, and VMAX is then fitted to your cue
-                  return c[VMAX] * (0.7 + 0.03 * force) * Math.pow(Math.max(0, power), c[CURVE]);
-              }
-
-              /** Ball 0 is the cue ball. top: -1 draw to 1 follow. side: -1 left to 1 right. spin: cue Spin 0..10. */
-              void shoot(double angle, double v, double top, double side, double spin) {
-                  double k = c[SPIN] * (0.5 + 0.05 * spin), dx = Math.cos(angle), dy = Math.sin(angle);
-                  for (int i = 0; i < n; i++) { vx[i] = vy[i] = wx[i] = wy[i] = s[i] = 0; pocket[i] = -1; }
-                  vx[0] = dx * v;
-                  vy[0] = dy * v;
-                  wx[0] = dx * v * k * top;
-                  wy[0] = dy * v * k * top;
-                  s[0] = -v * k * side;
-                  run();
-              }
-
-              void run() {
-                  points = events = bounces = 0;
-                  contact = -1;
-                  for (int i = 0; i < n; i++) phase(i);
-                  mark(0);
-                  double[] hit = new double[1];
-                  while (events++ < 3000) {
-                      double t = 1e9;
-                      int type = 0, a = -1, b = -1;
-                      for (int i = 0; i < n; i++) if (end[i] < t) { t = end[i]; type = 1; a = i; }
-                      if (a < 0) break;
-                      for (int i = 0; i < n; i++) {
-                          if (pocket[i] >= 0) continue;
-                          boolean mi = end[i] < 1e8;
-                          for (int j = i + 1; j < n; j++) {
-                              if (pocket[j] >= 0 || (!mi && end[j] > 1e8)) continue;
-                              double q = circle(x[i] - x[j], y[i] - y[j], vx[i] - vx[j], vy[i] - vy[j], ax[i] - ax[j], ay[i] - ay[j], 2, t);
-                              if (q < t) { t = q; type = 2; a = i; b = j; }
-                          }
-                          if (!mi) continue;
-                          double v = Math.abs(vx[i]) + Math.abs(ax[i]) * t, u = Math.abs(vy[i]) + Math.abs(ay[i]) * t;
-                          // clear of every rail for the whole step
-                          if (x[i] - v * t > 1 && x[i] + v * t < w - 1 && y[i] - u * t > 1 && y[i] + u * t < h - 1) continue;
-                          for (int k = 0; k < seg.length; k++) {
-                              double q = wall(i, seg[k], t);
-                              if (q < t) { t = q; type = 3; a = i; b = k; }
-                          }
-                          for (int k = 0; k < post.length; k++) {
-                              double q = circle(x[i] - post[k][0], y[i] - post[k][1], vx[i], vy[i], ax[i], ay[i], 1, t);
-                              if (q < t) { t = q; type = 4; a = i; b = k; }
-                          }
-                          for (int k = 0; k < 6; k++) {
-                              double q = circle(x[i] - hole[k][0], y[i] - hole[k][1], vx[i], vy[i], ax[i], ay[i], c[k < 4 ? CORNER : MIDDLE], t);
-                              if (q < t) { t = q; type = 5; a = i; b = k; }
-                          }
-                      }
-                      advance(t);
-                      if (type == 1) settle(a);
-                      else if (type == 2) {
-                          balls(a, b);
-                          if (a == 0 && contact < 0) { mark(0); contact = points - 1; }
-                          phase(b);
-                      } else if (type == 3) {
-                          rail(a, -seg[b][5], -seg[b][6]);
-                          if (a == 0 && b < 4 | (b >= 12 & b < 14)) bounces++;
-                      } else if (type == 4) {
-                          double dx = post[b][0] - x[a], dy = post[b][1] - y[a], d = Math.hypot(dx, dy);
-                          rail(a, dx / d, dy / d);
-                      } else {
-                          pocket[a] = b;
-                          vx[a] = vy[a] = wx[a] = wy[a] = s[a] = 0;
-                      }
-                      if (a == 0) mark(0);
-                      phase(a);
-                  }
-              }
-
-              void mark(int i) {
-                  if (!trace || points >= 600) return;
-                  if (points > 0 && Math.hypot(path[2 * points - 2] - x[i], path[2 * points - 1] - y[i]) < 1e-4) { rails[points - 1] = bounces; return; }
-                  path[2 * points] = x[i];
-                  path[2 * points + 1] = y[i];
-                  rails[points++] = bounces;
-              }
-
-              /** Works out how ball i moves from now on, and until when. */
-              void phase(int i) {
-                  ax[i] = ay[i] = 0;
-                  end[i] = 1e9;
-                  if (pocket[i] >= 0) return;
-                  double ux = vx[i] - wx[i], uy = vy[i] - wy[i], u = Math.hypot(ux, uy), v = Math.hypot(vx[i], vy[i]);
-                  if (u > 1e-7) {
-                      ax[i] = -c[SLIDE] * ux / u;
-                      ay[i] = -c[SLIDE] * uy / u;
-                      end[i] = u / (3.5 * c[SLIDE]);
-                  } else if (v > 1e-7) {
-                      ax[i] = -c[ROLL] * vx[i] / v;
-                      ay[i] = -c[ROLL] * vy[i] / v;
-                      end[i] = v / c[ROLL];
-                  }
-              }
-
-              boolean sliding(int i) { return Math.abs(vx[i] - wx[i]) + Math.abs(vy[i] - wy[i]) > 1e-6; }
-
-              void settle(int i) {
-                  if (sliding(i) || Math.hypot(vx[i], vy[i]) > 1e-5) { wx[i] = vx[i]; wy[i] = vy[i]; }
-                  else vx[i] = vy[i] = wx[i] = wy[i] = 0;
-                  if (Math.hypot(vx[i], vy[i]) < 1e-5) vx[i] = vy[i] = wx[i] = wy[i] = 0;
-              }
-
-              void advance(double t) {
-                  if (trace && end[0] < 1e8 && pocket[0] < 0 && sliding(0)) { // curved: add points in between
-                      double x0 = x[0], y0 = y[0];
-                      int k = (int) Math.min(12, Math.hypot(vx[0], vy[0]) * t / 1.5);
-                      for (int q = 1; q < k; q++) {
-                          double p = t * q / k;
-                          x[0] = x0 + vx[0] * p + ax[0] * p * p / 2;
-                          y[0] = y0 + vy[0] * p + ay[0] * p * p / 2;
-                          mark(0);
-                      }
-                      x[0] = x0;
-                      y[0] = y0;
-                  }
-                  for (int i = 0; i < n; i++) {
-                      if (pocket[i] >= 0) continue;
-                      s[i] -= Math.signum(s[i]) * Math.min(Math.abs(s[i]), c[SIDE] * t);
-                      if (end[i] > 1e8) continue;
-                      boolean slide = sliding(i);
-                      x[i] += vx[i] * t + ax[i] * t * t / 2;
-                      y[i] += vy[i] * t + ay[i] * t * t / 2;
-                      vx[i] += ax[i] * t;
-                      vy[i] += ay[i] * t;
-                      if (slide) { wx[i] -= 2.5 * ax[i] * t; wy[i] -= 2.5 * ay[i] * t; }
-                      else { wx[i] = vx[i]; wy[i] = vy[i]; }
-                      end[i] -= t;
-                  }
-              }
-
-              void balls(int i, int j) {
-                  double nx = (x[j] - x[i]) / 2, ny = (y[j] - y[i]) / 2, d = Math.hypot(nx, ny);
-                  nx /= d;
-                  ny /= d;
-                  double tx = -ny, ty = nx, rx = vx[i] - vx[j], ry = vy[i] - vy[j];
-                  double in = Math.max(0, rx * nx + ry * ny), jn = (1 + (in < 0.05 ? 0 : c[EBALL])) * in / 2;
-                  double slip = rx * tx + ry * ty + s[i] + s[j];
-                  double jt = Math.signum(slip) * Math.min(c[MUBALL] * jn, Math.abs(slip) / 7);
-                  vx[i] -= jn * nx + jt * tx;
-                  vy[i] -= jn * ny + jt * ty;
-                  vx[j] += jn * nx + jt * tx;
-                  vy[j] += jn * ny + jt * ty;
-                  s[i] -= 2.5 * jt;
-                  s[j] -= 2.5 * jt;
-              }
-
-              /** n points from the ball into the cushion. */
-              void rail(int i, double nx, double ny) {
-                  double tx = -ny, ty = nx, in = Math.max(0, vx[i] * nx + vy[i] * ny), jn = (1 + c[ECUSH]) * in;
-                  double slip = vx[i] * tx + vy[i] * ty + s[i];
-                  double jt = Math.signum(slip) * Math.min(c[MUCUSH] * jn, Math.abs(slip) / 3.5);
-                  vx[i] -= jn * nx + jt * tx;
-                  vy[i] -= jn * ny + jt * ty;
-                  s[i] -= 2.5 * jt;
-                  double wn = (wx[i] * nx + wy[i] * ny) * (1 - c[KEEP]);
-                  wx[i] -= wn * nx;
-                  wy[i] -= wn * ny;
-              }
-
-              double wall(int i, double[] g, double lim) {
-                  double px = x[i] - g[0], py = y[i] - g[1];
-                  double h0 = px * g[5] + py * g[6] - 1, h1 = vx[i] * g[5] + vy[i] * g[6], h2 = (ax[i] * g[5] + ay[i] * g[6]) / 2, t;
-                  if (h0 < -1) return 1e9; // behind this face
-                  if (h0 <= 1e-9) {
-                      if (h1 > -1e-3) return 1e9;
-                      t = 0;
-                  } else {
-                      double disc = h1 * h1 - 4 * h2 * h0;
-                      if (disc < 0) return 1e9;
-                      double q = -0.5 * (h1 + (h1 < 0 ? -1 : 1) * Math.sqrt(disc)), t1 = q == 0 ? 1e9 : h0 / q, t2 = h2 == 0 ? 1e9 : q / h2;
-                      if (t1 > t2) { double z = t1; t1 = t2; t2 = z; }
-                      t = t1 > 0 ? t1 : t2;
-                      if (!(t > 0) || t >= lim || h1 + 2 * h2 * t >= 0) return 1e9;
-                  }
-                  double along = (px + vx[i] * t + ax[i] * t * t / 2) * g[2] + (py + vy[i] * t + ay[i] * t * t / 2) * g[3];
-                  return along >= 0 && along <= g[4] ? t : 1e9;
-              }
-
-              final double[] crit = new double[4];
-
-              /** First time the gap |d + vt + at²/2| closes to r, before lim. Exact quartic, split at its turning points. */
-              double circle(double dx, double dy, double vx, double vy, double ax, double ay, double r, double lim) {
-                  double d2 = dx * dx + dy * dy, c0 = d2 - r * r, c1 = 2 * (dx * vx + dy * vy);
-                  if (c0 <= 1e-9) return c1 < -2e-3 ? 0 : 1e9;
-                  double sp = Math.abs(vx) + Math.abs(vy) + (Math.abs(ax) + Math.abs(ay)) * lim, reach = r + sp * lim;
-                  if (d2 > reach * reach) return 1e9;
-                  double c4 = (ax * ax + ay * ay) / 4, c3 = vx * ax + vy * ay, c2 = vx * vx + vy * vy + dx * ax + dy * ay;
-                  int k = cubic(4 * c4, 3 * c3, 2 * c2, c1);
-                  double t0 = 0;
-                  for (int i = 0; i <= k; i++) {
-                      double t1 = i == k ? lim : Math.min(lim, crit[i]);
-                      if (t1 <= t0) continue;
-                      if ((((c4 * t1 + c3) * t1 + c2) * t1 + c1) * t1 + c0 <= 0) {
-                          double a = t0, b = t1;
-                          for (int q = 0; q < 60 && b - a > 1e-13 * (1 + b); q++) {
-                              double m = (a + b) / 2;
-                              if (q % 3 != 2) { // Newton, kept inside the bracket
-                                  double g = (((c4 * m + c3) * m + c2) * m + c1) * m + c0, e = ((4 * c4 * m + 3 * c3) * m + 2 * c2) * m + c1;
-                                  if (g > 0) a = m; else b = m;
-                                  double z = m - g / e;
-                                  if (z > a && z < b) m = z; else continue;
-                              }
-                              if ((((c4 * m + c3) * m + c2) * m + c1) * m + c0 > 0) a = m; else b = m;
-                          }
-                          return a;
-                      }
-                      t0 = t1;
-                      if (t1 >= lim) break;
-                  }
-                  return 1e9;
-              }
-
-              /** Real roots of a cubic, sorted, into crit. */
-              int cubic(double a, double b, double c, double d) {
-                  if (Math.abs(a) < 1e-12) {
-                      if (Math.abs(b) < 1e-12) {
-                          if (Math.abs(c) < 1e-12) return 0;
-                          crit[0] = -d / c;
-                          return 1;
-                      }
-                      double q = c * c - 4 * b * d;
-                      if (q < 0) return 0;
-                      q = Math.sqrt(q);
-                      crit[0] = Math.min((-c - q) / (2 * b), (-c + q) / (2 * b));
-                      crit[1] = Math.max((-c - q) / (2 * b), (-c + q) / (2 * b));
-                      return 2;
-                  }
-                  b /= a; c /= a; d /= a;
-                  double p = c - b * b / 3, q = 2 * b * b * b / 27 - b * c / 3 + d, o = -b / 3, disc = q * q / 4 + p * p * p / 27;
-                  if (disc > 0) {
-                      double r = Math.sqrt(disc);
-                      crit[0] = Math.cbrt(-q / 2 + r) + Math.cbrt(-q / 2 - r) + o;
-                      return 1;
-                  }
-                  double m = 2 * Math.sqrt(-p / 3), th = m == 0 ? 0 : Math.acos(Math.max(-1, Math.min(1, 3 * q / (p * m)))) / 3;
-                  crit[2] = m * Math.cos(th) + o;
-                  crit[0] = m * Math.cos(th + 2 * Math.PI / 3) + o;
-                  crit[1] = m * Math.cos(th - 2 * Math.PI / 3) + o;
-                  if (crit[0] > crit[1]) { double z = crit[0]; crit[0] = crit[1]; crit[1] = z; }
-                  return 3;
-              }
-          }
-          EOF
-          cat > src/main/java/com/aim/Balls.java <<'EOF'
-          package com.aim;
-
-          /**
-           * Finds every ball by comparing with the felt around it, so the table color doesn't matter.
-           * Balls only move between shots, so positions are averaged over several looks.
-           */
-          public class Balls {
-              public static final int MAX = Sim.MAX;
-              public int n;
-              public final float[] x = new float[MAX], y = new float[MAX];
-              public final int[] seen = new int[MAX], gone = new int[MAX], color = new int[MAX];
-              public int version; // goes up when the picture of the table changes
-
-              static final int CELL = 46; // sample cells per side are CELL pixels
-              int gw, gh, mw, mh;
-              int[][] felt = new int[3][];
-              byte[] mask = new byte[0]; // 0 felt, 1 ball, 2 can't tell (covered by our own drawing)
-              int[] sum = new int[0];
-              final int[] hist = new int[256];
-              int fn;
-              final float[] fx = new float[64], fy = new float[64], fs = new float[64];
-
-              public void clear() { n = 0; version++; }
-
-              public int ready() { int k = 0; for (int i = 0; i < n; i++) if (seen[i] >= 2) k++; return k; }
-
-              public void look(byte[] d, int stride, int ox, int oy, float l, float t, float r, float b, float R) {
-                  int x0 = Math.round(l) - ox, y0 = Math.round(t) - oy, tw = Math.round(r - l), th = Math.round(b - t);
-                  if (tw < 100 || th < 100) return;
-                  gw = Math.max(2, tw / CELL);
-                  gh = Math.max(2, th / CELL);
-                  if (felt[0] == null || felt[0].length != gw * gh) felt = new int[3][gw * gh];
-                  // felt color per cell = the most common brightness of each channel over a 3x3 neighbourhood
-                  for (int gy = 0; gy < gh; gy++)
-                      for (int gx = 0; gx < gw; gx++) {
-                          int ax = Math.max(0, (gx - 1) * tw / gw), bx = Math.min(tw, (gx + 2) * tw / gw);
-                          int ay = Math.max(0, (gy - 1) * th / gh), by = Math.min(th, (gy + 2) * th / gh);
-                          for (int c = 0; c < 3; c++) {
-                              java.util.Arrays.fill(hist, 0);
-                              int total = 0;
-                              for (int y = ay + 3; y < by; y += 7)
-                                  for (int x = ax + 3; x < bx; x += 7) { hist[d[(y0 + y) * stride + (x0 + x) * 4 + c] & 255]++; total++; }
-                              int k = 0, s = 0;
-                              while (k < 255 && (s += hist[k]) < total / 2) k++;
-                              felt[c][gy * gw + gx] = k;
-                          }
-                      }
-                  mw = tw / 2;
-                  mh = th / 2;
-                  if (mask.length < mw * mh) { mask = new byte[mw * mh]; sum = new int[(mw + 1) * (mh + 1)]; }
-                  for (int y = 0; y < mh; y++) {
-                      float v = Math.max(0, Math.min(gh - 1.001f, (y * 2f) / th * gh - 0.5f));
-                      int vy = (int) v, row = 0;
-                      v -= vy;
-                      for (int x = 0; x < mw; x++) {
-                          float u = Math.max(0, Math.min(gw - 1.001f, (x * 2f) / tw * gw - 0.5f));
-                          int ux = (int) u, i = vy * gw + ux;
-                          u -= ux;
-                          int o = (y0 + y * 2) * stride + (x0 + x * 2) * 4;
-                          int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
-                          float a = (1 - u) * (1 - v), e = u * (1 - v), f = (1 - u) * v, g = u * v;
-                          float fr = felt[0][i] * a + felt[0][i + 1] * e + felt[0][i + gw] * f + felt[0][i + gw + 1] * g;
-                          float fg = felt[1][i] * a + felt[1][i + 1] * e + felt[1][i + gw] * f + felt[1][i + gw + 1] * g;
-                          float fb = felt[2][i] * a + felt[2][i + 1] * e + felt[2][i + gw] * f + felt[2][i + gw + 1] * g;
-                          // a shadow is felt made darker: remove brightness, then compare what's left
-                          float k = (p * fr + q * fg + s * fb) / (fr * fr + fg * fg + fb * fb + 1);
-                          float off = Math.abs(p - k * fr) + Math.abs(q - k * fg) + Math.abs(s - k * fb);
-                          byte m = (byte) (k < 0.2f || k > 1.3f || off > 34 + 12 * k ? 1 : 0);
-                          if (ours(p, q, s)) m = 2;
-                          mask[y * mw + x] = m;
-                          if (m == 1) row++;
-                          sum[(y + 1) * (mw + 1) + x + 1] = sum[y * (mw + 1) + x + 1] + row;
-                      }
-                  }
-                  find(l, t, R);
-                  merge(d, stride, ox, oy, l, t, R);
-              }
-
-              /** Colors only this app draws. */
-              static boolean ours(int r, int g, int b) {
-                  return r > 185 && g < 135 && b > 150 && r - g > 90 || g > 165 && r < 115 && b > 90 && b < 170 && g - r > 95;
-              }
-
-              void find(float l, float t, float R) {
-                  fn = 0;
-                  float q = R / 2;
-                  int half = (int) (q * 0.62f), z = mw + 1;
-                  float area = 4f * half * half;
-                  for (int y = half; y < mh - half; y += 2)
-                      for (int x = half; x < mw - half; x += 2) {
-                          int a = (y - half) * z, b = (y + half) * z;
-                          if (sum[b + x + half] - sum[b + x - half] - sum[a + x + half] + sum[a + x - half] < area * 0.72f) continue;
-                          float s = disc(x, y, q);
-                          if (s < 0.80f) continue;
-                          put(x, y, s, q);
-                      }
-                  for (int i = 0; i < fn; i++) {
-                      // climb to the best spot, then finish with the edge
-                      float step = 1;
-                      while (step > 0.2f) {
-                          float bx = fx[i], by = fy[i], bs = fs[i];
-                          for (int k = 0; k < 8; k++) {
-                              float cx = fx[i] + step * Detector.CO[k * 6], cy = fy[i] + step * Detector.SI[k * 6], s = disc(cx, cy, q);
-                              if (s > bs + 1e-4f) { bs = s; bx = cx; by = cy; }
-                          }
-                          if (bs > fs[i]) { fs[i] = bs; fx[i] = bx; fy[i] = by; } else step /= 2;
-                      }
-                  }
-                  // drop duplicates that climbed to the same ball
-                  for (int i = 0; i < fn; i++)
-                      for (int j = i + 1; j < fn; j++)
-                          if (Math.hypot(fx[i] - fx[j], fy[i] - fy[j]) < q * 1.6f) {
-                              int k = fs[i] >= fs[j] ? j : i;
-                              fn--;
-                              fx[k] = fx[fn]; fy[k] = fy[fn]; fs[k] = fs[fn];
-                              i = -1;
-                              break;
-                          }
-                  for (int i = 0; i < fn; i++) {
-                      edge(i, q);
-                      fx[i] = l + fx[i] * 2 + 0.5f;
-                      fy[i] = t + fy[i] * 2 + 0.5f;
-                  }
-              }
-
-              void put(float x, float y, float s, float q) {
-                  for (int i = 0; i < fn; i++)
-                      if (Math.hypot(fx[i] - x, fy[i] - y) < q * 1.2f) {
-                          if (s > fs[i]) { fx[i] = x; fy[i] = y; fs[i] = s; }
-                          return;
-                      }
-                  if (fn < 64) { fx[fn] = x; fy[fn] = y; fs[fn++] = s; }
-              }
-
-              int at(float x, float y) {
-                  int a = (int) (x + 0.5f), b = (int) (y + 0.5f);
-                  return a < 0 || b < 0 || a >= mw || b >= mh ? 0 : mask[b * mw + a];
-              }
-
-              /** How ball-like: filled inside, felt just outside. */
-              float disc(float x, float y, float q) {
-                  int in = 0, n = 0, out = 0, m = 0;
-                  for (int k = 0; k < 48; k += 2)
-                      for (int r = 1; r <= 4; r++) {
-                          int v = at(x + Detector.CO[k] * q * r * 0.22f, y + Detector.SI[k] * q * r * 0.22f);
-                          if (v == 2) continue;
-                          n++;
-                          in += v;
-                      }
-                  if (n < 30) return 0;
-                  for (int k = 0; k < 48; k += 2) {
-                      int v = at(x + Detector.CO[k] * q * 1.18f, y + Detector.SI[k] * q * 1.18f);
-                      if (v == 2) continue;
-                      m++;
-                      out += v;
-                  }
-                  return in / (float) n - (m == 0 ? 0 : 0.18f * out / m);
-              }
-
-              void edge(int i, float q) {
-                  for (int pass = 0; pass < 3; pass++) {
-                      double sx = 0, sy = 0, xx = 0, xy = 0, yy = 0, sr = 0, sc = 0, ss = 0;
-                      int n = 0;
-                      for (int k = 0; k < 48; k++) {
-                          float c = Detector.CO[k], s = Detector.SI[k], e = 99;
-                          for (float r = q * 0.7f; r < q * 1.35f; r += 0.25f) {
-                              int v = at(fx[i] + c * r, fy[i] + s * r);
-                              if (v == 2) break;
-                              if (v == 0) { e = r; break; }
-                          }
-                          if (e == 99) continue; // touching another ball, or under a line
-                          e -= q;
-                          sx += e * c; sy += e * s; sr += e; sc += c; ss += s;
-                          xx += c * c; xy += c * s; yy += s * s;
-                          n++;
-                      }
-                      if (n < 16) return;
-                      // remove the average so a slightly wrong ball size doesn't pull sideways
-                      double m = sr / n;
-                      sx -= m * sc; sy -= m * ss; xx -= sc * sc / n; yy -= ss * ss / n; xy -= sc * ss / n;
-                      double det = xx * yy - xy * xy;
-                      if (det < 4) return;
-                      double dx = (sx * yy - sy * xy) / det, dy = (sy * xx - sx * xy) / det;
-                      if (Math.hypot(dx, dy) > q * 0.3) return;
-                      fx[i] += dx;
-                      fy[i] += dy;
-                  }
-              }
-
-              void merge(byte[] d, int stride, int ox, int oy, float l, float t, float R) {
-                  boolean[] used = new boolean[64];
-                  for (int i = 0; i < n; i++) {
-                      int best = -1;
-                      double bd = R * 0.5;
-                      for (int k = 0; k < fn; k++) {
-                          double q = Math.hypot(fx[k] - x[i], fy[k] - y[i]);
-                          if (!used[k] && q < bd) { bd = q; best = k; }
-                      }
-                      if (best >= 0) {
-                          used[best] = true;
-                          gone[i] = 0;
-                          if (bd > 1.6) { x[i] = fx[best]; y[i] = fy[best]; seen[i] = 1; version++; continue; } // it moved
-                          float k = 1f / Math.min(12, ++seen[i]), mx = (fx[best] - x[i]) * k, my = (fy[best] - y[i]) * k;
-                          if (seen[i] <= 12 || Math.hypot(mx, my) > 0.05) { x[i] += mx; y[i] += my; if (seen[i] == 2 || Math.hypot(mx, my) > 0.15) version++; }
-                      } else {
-                          // felt visible where the ball was: it has left. Otherwise something is just covering it.
-                          int f = 0, u = 0;
-                          float mx = (x[i] - l) / 2, my = (y[i] - t) / 2;
-                          for (int k = 0; k < 48; k++) {
-                              int v = at(mx + Detector.CO[k] * R * 0.25f, my + Detector.SI[k] * R * 0.25f);
-                              if (v == 0) f++;
-                              if (v == 2) u++;
-                          }
-                          gone[i] += f > 24 ? 6 : u > 12 ? 0 : 1;
-                      }
-                  }
-                  for (int i = 0; i < n; i++)
-                      if (gone[i] >= 12) {
-                          n--;
-                          x[i] = x[n]; y[i] = y[n]; seen[i] = seen[n]; gone[i] = gone[n]; color[i] = color[n];
-                          version++;
-                          i--;
-                      }
-                  for (int k = 0; k < fn && n < MAX; k++)
-                      if (!used[k]) { x[n] = fx[k]; y[n] = fy[k]; seen[n] = 1; gone[n] = 0; n++; }
-                  for (int i = 0; i < n; i++) if (seen[i] < 12) color[i] = shade(d, stride, x[i] - ox, y[i] - oy, R);
-              }
-
-              /** Average of the colorful part of a ball, used to recognize it after a shot. */
-              static int shade(byte[] d, int stride, float x, float y, float R) {
-                  double a = 0, b = 0, c = 0, w = 1e-6;
-                  for (int k = 0; k < 48; k++)
-                      for (int r = 1; r <= 4; r++) {
-                          int o = Math.round(y + Detector.SI[k] * R * r * 0.2f) * stride + Math.round(x + Detector.CO[k] * R * r * 0.2f) * 4;
-                          if (o < 0 || o + 2 >= d.length) continue;
-                          int p = d[o] & 255, q = d[o + 1] & 255, s = d[o + 2] & 255;
-                          double sat = Math.max(p, Math.max(q, s)) - Math.min(p, Math.min(q, s)) + 4;
-                          a += p * sat; b += q * sat; c += s * sat; w += sat;
-                      }
-                  return (int) (a / w) << 16 | (int) (b / w) << 8 | (int) (c / w);
-              }
-          }
-          EOF
-          cat > src/main/java/com/aim/Shots.java <<'EOF'
-          package com.aim;
-          import java.util.ArrayList;
-          import java.util.List;
-          import java.util.Locale;
-
-          /** Remembers real shots, measures how far off the predictions were, and fits the constants to them. */
-          public class Shots {
-              public static class Shot {
-                  double w, h, angle, power, force, top, side, spin;
-                  double[] x, y;      // before, in ball radii; 0 is the cue ball
-                  double[] fx, fy;    // after; NaN = pocketed
-                  double trust;       // 1 = predictable, near 0 = a hair's difference changes everything
-              }
-
-              final List<Shot> list = new ArrayList<>();
-              static final int NEED = 8, KEEP = 60;
-
-              synchronized void add(Shot s) { list.add(s); if (list.size() > KEEP) for (int i = 0; i < 4; i++) list.remove(0); } // by fours: keeps the held-back ones held back
-              synchronized Shot[] all() { return list.toArray(new Shot[0]); }
-
-              static void play(Sim sim, Shot s, double[] c) {
-                  sim.c = c;
-                  sim.trace = false;
-                  sim.table(s.w, s.h);
-                  sim.n = s.x.length;
-                  System.arraycopy(s.x, 0, sim.x, 0, sim.n);
-                  System.arraycopy(s.y, 0, sim.y, 0, sim.n);
-                  sim.shoot(s.angle, sim.speed(s.power, s.force), s.top, s.side, s.spin);
-              }
-
-              /** Average miss per ball that moved, in ball radii. One wild shot can't dominate. out: {misses, moved, pockets right, pockets} */
-              static double error(Sim sim, Shot s, double[] c, List<Double> each, int[] out) {
-                  play(sim, s, c);
-                  double sum = 0;
-                  int k = 0;
-                  for (int i = 0; i < sim.n; i++) {
-                      boolean in = sim.pocket[i] >= 0, real = Double.isNaN(s.fx[i]);
-                      if (in || real) {
-                          if (out != null) { out[1]++; if (in == real) out[0]++; }
-                          if (in != real) sum += 8;
-                          k++;
-                          continue;
-                      }
-                      double d = Math.hypot(sim.x[i] - s.fx[i], sim.y[i] - s.fy[i]);
-                      if (Math.hypot(s.x[i] - s.fx[i], s.y[i] - s.fy[i]) < 0.2 && d < 0.2) continue; // never moved
-                      if (each != null) each.add(d);
-                      sum += Math.min(d, 12);
-                      k++;
-                  }
-                  return k == 0 ? 0 : sum / k;
-              }
-
-              /** Replays the shot with tiny changes: if the result scatters, the shot says little about the constants. */
-              static double trust(Sim sim, Shot s) {
-                  double[] x = null, y = null;
-                  double spread = 0, a = s.angle, p = s.power;
-                  for (int k = 0; k < 5; k++) {
-                      s.angle = a + (k == 1 ? 0.0006 : k == 2 ? -0.0006 : 0);
-                      s.power = p * (k == 3 ? 1.01 : k == 4 ? 0.99 : 1);
-                      play(sim, s, Sim.DEF);
-                      if (k == 0) { x = java.util.Arrays.copyOf(sim.x, sim.n); y = java.util.Arrays.copyOf(sim.y, sim.n); continue; }
-                      for (int i = 0; i < sim.n; i++) spread += Math.min(20, Math.hypot(sim.x[i] - x[i], sim.y[i] - y[i])) / 4;
-                  }
-                  s.angle = a;
-                  s.power = p;
-                  return 1 / (1 + spread / 3);
-              }
-
-              /** part: 0 all shots, 1 the ones used for fitting, 2 the ones held back to check the fit. */
-              static double total(Sim sim, Shot[] all, double[] c, int part) {
-                  double sum = 0, w = 0;
-                  for (int i = 0; i < all.length; i++) {
-                      if (part != 0 && (i % 4 == 3) != (part == 2)) continue;
-                      double e = error(sim, all[i], c, null, null);
-                      if (all[i].trust == 0) all[i].trust = trust(sim, all[i]);
-                      sum += all[i].trust * e / (e + 2);
-                      w += all[i].trust; // close matches count most: a few shots are chaotic and can't be predicted by anyone
-                  }
-                  double pull = 0; // stay near sensible values when the shots don't say otherwise
-                  for (int i = 0; i < c.length; i++) pull += Math.pow((c[i] - Sim.DEF[i]) / (Sim.HI[i] - Sim.LO[i]), 2);
-                  return w == 0 ? 0 : sum / w + (part == 1 ? 0.004 * pull : 0);
-              }
-
-              /** Pattern search from the current constants. Returns new ones only if held-back shots also improve. */
-              static double[] fit(Shot[] all, double[] now) {
-                  if (all.length < NEED) return null;
-                  Sim sim = new Sim();
-                  java.util.Random rnd = new java.util.Random(all.length);
-                  // wide search first, then polish the most promising starts
-                  int starts = 5;
-                  double[][] pool = new double[starts + 2][];
-                  double[] err = new double[starts];
-                  java.util.Arrays.fill(err, 1e9);
-                  for (int k = 0; k < 2500; k++) {
-                      double[] q = Sim.DEF.clone();
-                      for (int i = 0; i < Sim.COUNT; i++) {
-                          double u = rnd.nextDouble() * 1.6 - 0.8;
-                          q[i] = clamp(i, i < 5 ? q[i] * Math.exp(u * (i == Sim.CURVE ? 0.6 : 1)) : q[i] + u * (Sim.HI[i] - Sim.LO[i]) * 0.5);
-                      }
-                      double e = total(sim, all, q, 1);
-                      int w = 0;
-                      for (int i = 1; i < starts; i++) if (err[i] > err[w]) w = i;
-                      if (e < err[w]) { err[w] = e; pool[w] = q; }
-                  }
-                  pool[starts] = now;
-                  pool[starts + 1] = Sim.DEF;
-                  double[] best = null;
-                  double top = 1e9;
-                  for (double[] from : pool) {
-                      double[] c = from.clone();
-                      double e = total(sim, all, c, 1), size = 0.15;
-                      for (int k = 0, idle = 0; k < 1500 && size > 0.0005; k++) {
-                          double[] q = c.clone();
-                          int m = 1 + rnd.nextInt(3); // nudge a few constants together: several trade off against each other
-                          for (int z = 0; z < m; z++) {
-                              int i = rnd.nextInt(Sim.COUNT);
-                              q[i] = clamp(i, q[i] + rnd.nextGaussian() * size * (Sim.HI[i] - Sim.LO[i]));
-                          }
-                          double g = total(sim, all, q, 1);
-                          if (g < e) { e = g; c = q; idle = 0; size *= 1.15; }
-                          else if (++idle > 25) { idle = 0; size *= 0.75; }
-                      }
-                      if (e < top) { top = e; best = c; }
-                  }
-                  return total(sim, all, best, 2) < total(sim, all, now, 2) * 0.98 ? best : null;
-              }
-
-              static double clamp(int i, double v) { return Math.max(Sim.LO[i], Math.min(Sim.HI[i], v)); }
-
-              static String report(Shot[] all, double[] c) {
-                  if (all.length == 0) return "Accuracy: no shots recorded yet";
-                  String kind = "";
-                  if (all.length >= NEED) { // judge only on shots that were not used for tuning
-                      List<Shot> held = new ArrayList<>();
-                      for (int i = 3; i < all.length; i += 4) held.add(all[i]);
-                      kind = " kept out of the tuning";
-                      all = held.toArray(new Shot[0]);
-                  }
-                  Sim sim = new Sim();
-                  List<Double> d = new ArrayList<>();
-                  int[] p = new int[2];
-                  for (Shot s : all) error(sim, s, c, d, p);
-                  java.util.Collections.sort(d);
-                  String s = "Accuracy over " + all.length + (all.length == 1 ? " shot" : " shots") + kind + ": ";
-                  if (d.size() > 0) s += String.format(Locale.US, "typical miss %.1f ball widths", d.get(d.size() / 2) / 2);
-                  if (p[1] > 0) s += (d.size() > 0 ? ", " : "") + "pockets right " + p[0] + " of " + p[1];
-                  return s;
-              }
-
-              static String join(double[] a) {
-                  StringBuilder b = new StringBuilder();
-                  for (double v : a) b.append(b.length() > 0 ? "," : "").append(Double.isNaN(v) ? "x" : String.format(Locale.US, "%.4f", v));
-                  return b.toString();
-              }
-
-              static double[] split(String s) {
-                  String[] p = s.split(",");
-                  double[] a = new double[p.length];
-                  for (int i = 0; i < a.length; i++) a[i] = p[i].equals("x") ? Double.NaN : Double.parseDouble(p[i]);
-                  return a;
-              }
-
-              synchronized String save() {
-                  StringBuilder b = new StringBuilder();
-                  for (Shot s : list)
-                      b.append(join(new double[]{s.w, s.h, s.angle, s.power, s.force, s.top, s.side, s.spin})).append(';').append(join(s.x)).append(';')
-                              .append(join(s.y)).append(';').append(join(s.fx)).append(';').append(join(s.fy)).append('\n');
-                  return b.toString();
-              }
-
-              synchronized void load(String text) {
-                  list.clear();
-                  for (String line : text.split("\n")) {
-                      String[] p = line.split(";");
-                      if (p.length != 5) continue;
-                      double[] a = split(p[0]);
-                      Shot s = new Shot();
-                      s.w = a[0]; s.h = a[1]; s.angle = a[2]; s.power = a[3]; s.force = a[4]; s.top = a[5]; s.side = a[6]; s.spin = a[7];
-                      s.x = split(p[1]); s.y = split(p[2]); s.fx = split(p[3]); s.fy = split(p[4]);
-                      list.add(s);
-                  }
-              }
-          }
-          EOF
-          cat > src/main/java/com/aim/Engine.java <<'EOF'
-          package com.aim;
-          import java.util.ArrayList;
-          import java.util.List;
-
-          /** Turns each frame into what to draw. Everything here runs off the UI thread. */
-          public class Engine {
-              public static class View {
-                  public float[] cue = new float[0]; // points; NaN breaks the line
-                  public boolean scratch, stops;     // how the drawn cue path ends
-                  public float endX, endY;
-                  public float[] pots = new float[0]; // centres of balls predicted to go in
-                  public float[] rings = new float[0], end = new float[0]; // outlines, broken where they'd cover the game's lines
-                  public float R;
-              }
-
-              /** What the ball finder saw. Never changed once handed over. */
-              public static class Table {
-                  int n, version;
-                  float[] x, y;
-                  int[] color;
-                  long at;
-              }
-
-              public final Detector det = new Detector();
-              public final Sim sim = new Sim();
-              public final Shots shots = new Shots();
-              public volatile Table table = new Table();
-              public volatile double[] constants = Sim.DEF.clone();
-              public double planned = 0.5, force = 9, spin = 8;
-              public int maxRails = 4;
-              public boolean live;
-              public String status = "";
-              public int runs; // how many simulations were needed, for testing
-              public double usedPower;
-
-              // angles in radians, positions in pixels
-              final Euro gx = new Euro(3, 0.3, 0.25), gy = new Euro(3, 0.3, 0.25), cx = new Euro(2, 0.2, 0.3), cy = new Euro(2, 0.2, 0.3);
-              final Euro line = new Euro(3, 25, 0.0004), aim = new Euro(3, 25, 0.0003), pull = new Euro(6, 20, 0.004);
-              double lastLine, lastAim;
-              View view = new View();
-              double[] key = new double[0];
-              final float[] wx = new float[Sim.MAX * 2], wy = new float[Sim.MAX * 2];
-              final int[] score = new int[Sim.MAX * 2];
-              int watched;
-              final int[] order = new int[Sim.MAX]; // simulated ball -> table ball
-
-              // shot recording
-              Shots.Shot armed, waiting;
-              Table before;
-              int[] beforeOrder;
-              long lastRing, armedAt, firedAt;
-              public volatile int recorded;
-
-              static double near(double a, double ref) { return ref + Detector.wrap(a - ref); }
-
-              /** Returns the picture to draw; the same object again if nothing changed. power: -1 when it can't be read. */
-              public View frame(byte[] d, int stride, int w, int h, double power, double sideIn, double topIn, long now) {
-                  Detector.Result r = det.detect(d, stride, w, h);
-                  status = r.status;
-                  live = r.ok;
-                  record(r.ok, now);
-                  if (!r.ok) return view;
-                  lastRing = now;
-                  float R = det.R;
-                  double g = gx.add(r.gx, now, R * 2), k = gy.add(r.gy, now, R * 2);
-                  double qx = cx.add(r.cx, now, R * 0.5), qy = cy.add(r.cy, now, R * 0.5);
-                  lastAim = aim.add(near(r.aim, lastAim), now, 0.15);
-                  if (r.hit) lastLine = line.add(near(r.line, lastLine), now, 0.2);
-                  boolean pulling = power > 0.02;
-                  double p = pulling ? pull.add(power, now, 0.3) : planned;
-                  usedPower = p;
-                  Table t = table;
-
-                  double[] in = {g, k, qx, qy, lastAim, r.hit ? lastLine : 9, p, sideIn, topIn, t.version, force, spin, maxRails, det.l, det.t, det.r, det.b, R,
-                          Math.round(r.objEnd / 4), Math.round(r.cueEnd / 4), constants.hashCode()};
-                  boolean same = in.length == key.length;
-                  for (int i = 0; same && i < in.length; i++) same = in[i] == key[i];
-                  if (!same) {
-                      key = in;
-                      setup(t, g, k, qx, qy, r.hit, R);
-                      sim.c = constants;
-                      sim.trace = true;
-                      sim.table((det.r - det.l) / R, (det.b - det.t) / R);
-                      armed(t, p, sideIn, topIn, pulling, now); // reads positions before they move
-                      sim.shoot(lastAim, sim.speed(p, force), topIn, sideIn, spin);
-                      runs++;
-                  } else if (pulling) armedAt = now;
-                  boolean flip = settlePots(R);
-                  if (same && !flip) return view;
-                  View v = new View();
-                  v.R = R;
-                  trace(v, r, g, k, qx, qy, R);
-                  int c = 0;
-                  for (int i = 0; i < watched; i++) if (score[i] > 50) c++;
-                  v.pots = new float[c * 2];
-                  c = 0;
-                  for (int i = 0; i < watched; i++) if (score[i] > 50) { v.pots[c++] = wx[i]; v.pots[c++] = wy[i]; }
-                  ArrayList<Float> o = new ArrayList<>();
-                  for (int i = 0; i < c; i += 2) circle(o, v.pots[i], v.pots[i + 1], R * 1.42);
-                  v.rings = flat(o);
-                  o.clear();
-                  if (v.scratch || v.stops) circle(o, v.endX, v.endY, R);
-                  v.end = flat(o);
-                  return view = v;
-              }
-
-              /** Loads the balls. The game's own lines say exactly where the target ball is, so they win over the ball finder. */
-              void setup(Table t, double g, double k, double qx, double qy, boolean hit, float R) {
-                  int n = 1, target = -1;
-                  double tx = g + 2 * R * Math.cos(lastLine), ty = k + 2 * R * Math.sin(lastLine);
-                  order[0] = -1;
-                  put(0, qx, qy, R);
-                  for (int i = 0; i < t.n && n < Sim.MAX - 1; i++) {
-                      double x = t.x[i], y = t.y[i];
-                      if (Math.hypot(x - qx, y - qy) < R * 0.9) { order[0] = i; continue; }
-                      if (hit && Math.hypot(x - tx, y - ty) < R * 0.8) { x = tx; y = ty; target = n; }
-                      order[n] = i;
-                      put(n++, x, y, R);
-                  }
-                  if (hit && target < 0) { target = n; order[n] = -1; put(n++, tx, ty, R); }
-                  sim.n = n;
-                  // small reading errors can leave balls slightly inside each other: ease the less certain one away
-                  for (int pass = 0; pass < 4; pass++)
-                      for (int i = 0; i < n; i++)
-                          for (int j = i + 1; j < n; j++) {
-                              double dx = sim.x[j] - sim.x[i], dy = sim.y[j] - sim.y[i], q = Math.hypot(dx, dy);
-                              if (q >= 2 || q < 0.5) continue;
-                              double m = (2.0001 - q) / q;
-                              boolean fi = i == 0 || i == target, fj = j == target;
-                              double a = fi && !fj ? 0 : fj && !fi ? m : m / 2, b = m - a;
-                              sim.x[i] -= dx * a; sim.y[i] -= dy * a;
-                              sim.x[j] += dx * b; sim.y[j] += dy * b;
-                          }
-                  double w = (det.r - det.l) /
+          echo "$SOURCE" | base64 -di > source.tar.xz
+          tar -xJf source.tar.xz
+          find src -name '*.java' | xargs wc -l
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aim-apk
+          path: build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+# The app's source code, compressed so it can be pasted on a phone.
+# If any of it gets cut off, the build turns red instead of green.
+env:
+  SOURCE: |
+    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
